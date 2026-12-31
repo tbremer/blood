@@ -69,6 +69,8 @@ priv fn lsp_clear_index(mut be: LspBackend) {
     be.defs = []
     be.defs_by_path = Map.new()
     be.expr_targets = Map.new()
+    be.def_members = Map.new()
+    be.pkg_by_rel = Map.new()
     be.snapshots = blood.lsp.SnapshotStore.new()
     be.open_base_text.clear()
     be.indexed_digests.clear()
@@ -208,7 +210,8 @@ priv fn refresh_once(mut be: LspBackend, can_retry: bool) -> RefreshAttempt need
         if uri_by_rel.get_view_str(rel) is .Some(uri)
             && be.open_docs.get_view_str(uri) is .Some(doc)
         {
-            overlays.insert(rel.clone(), doc.text.clone())
+            let text = if be.probe is .Some(p) && p.uri == doc.uri { p.text } else { doc.text }
+            overlays.insert(rel.clone(), text.clone())
             open_rels.push(rel.clone())
         }
     }
@@ -500,6 +503,21 @@ priv fn refresh_once(mut be: LspBackend, can_retry: bool) -> RefreshAttempt need
             return_session_on_fault(mut be.resident, move owner, qf)
             return refresh_fault_outcome("read open failed", qf, retry)
         }
+    }
+    if be.probe is .Some(p) {
+        let members = p.members
+        let probe_err: Option<blood.query.QueryFault> = try {
+            lsp_probe_read(mut be, mut read, upstream_pkgs, lazy_decls, members)?
+            .None
+        } catch {
+            qf => .Some(qf)
+        }
+        if probe_err is .Some(qf) {
+            return_session_on_fault(mut be.resident, move owner, qf)
+            return refresh_fault_outcome("completion failed", qf, retry)
+        }
+        let _ = blood.query.ResidentState.put_session(mut be.resident, move owner)
+        return .Done(.None)
     }
     let idx_err: Option<blood.query.QueryFault> = try {
         lsp_index_from_read(mut be, mut owner, mut read, uri_by_rel, open_rels, upstream_pkgs, lazy_decls)?
@@ -1194,6 +1212,13 @@ priv fn lsp_backend_handle(
                 lsp_resolve_definition(be, doc, byte_offset)
             }
             .Definition { id, result, token }
+        }
+        .Completion { id, doc, byte_offset, token } => {
+            lsp_ensure_roots(mut be)
+            lsp_rootless_focus_doc(mut be, doc.uri)
+            lsp_check_std_fresh(mut be)
+            let result = lsp_resolve_completion(mut be, doc, byte_offset)
+            .Completion { id, result, token }
         }
         .DocumentSymbols { id, doc, token } => {
             lsp_ensure_roots(mut be)

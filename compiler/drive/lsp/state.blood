@@ -68,6 +68,7 @@ priv struct LspDefInfo {
     priv selection_span: blood.lsp.ByteSpan
     priv parent_def_index: Option<u64> = .None
     priv container_name: Option<str> = .None
+    priv private: bool = false
 }
 
 /// Resolved `std` trait metadata: its nominal origin, store ordinal, display name, and visibility.
@@ -145,6 +146,19 @@ priv struct LspBackend {
     /// definitions so closed definitions do not pay an inline `Map` header.
     priv expr_targets: Map<u64, Map<u32, u64>> = Map.new()
     priv has_indexed: bool = false
+    /// Variants and operations of indexed definitions, keyed by `LspDefInfo.def_index`; most have none.
+    priv def_members: Map<u64, Vec<LspDefMember>> = Map.new()
+    /// Package of each indexed workspace file.
+    priv pkg_by_rel: Map<str, str> = Map.new()
+    /// Public `std` definitions for completion, and the `std` identity they were read from.
+    priv completion_std: Vec<LspDefInfo> = []
+    priv completion_std_members: Map<u64, Vec<LspDefMember>> = Map.new()
+    priv completion_std_of: Option<LspLastStd> = .None
+    /// Decoded `std` rows handed from one completion probe to the next.
+    priv completion_rows: Vec<K2Def> = []
+    /// Set only while `lsp_run_probe` drives a refresh, with what that refresh found.
+    priv probe: Option<LspProbe> = .None
+    priv probe_items: Vec<blood.lsp.CompletionItem> = []
 }
 
 priv fn lsp_backend_new(move cfg: LspBackendConfig) -> LspBackend {

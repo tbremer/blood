@@ -1,0 +1,145 @@
+/// Completion through the read-only `blood lsp` backend. Each source marks the cursor with `^`.
+/// The fixture names no `std` item, because these tests run without a mounted `std`.
+namespace blood.drive
+
+priv const LC_SHOP: str = "namespace shop\n\npub struct User { pub name: str, pub age: u64 }\npub enum Status { Open, Paid }\n/// Says hello.\npub fn User.greeting(u: User) -> str { u.name.clone() }\npub enum Found { Hit { user: User }, Miss }\npub fn find_user() -> Found { .Miss }\npriv fn hidden() -> u64 { 1 }\n"
+
+/// Completes at the `^` in `src`, saved as `main.blood` beside `shop.blood`.
+priv fn lc_complete(src: str) -> blood.lsp.CompletionList needs { std.os.Libc, std.sys.Fs, std.sys.Process }
+    fails { std.os.Errno, std.sys.IoError, blood.lsp.UriError, blood.emit.EmitFault }
+{
+    let dir = std.os.temp_dir(sse_tmp(), "blood-lsp-complete")?
+    defer { std.os.remove_all(dir) ?? () }
+    let at = lt_find_byte(src, "^")
+    let text = "${src[0..at]}${src[at + 1..src.len()]}"
+    lt_put("$dir/package.blood", "Package { name: \"demo\" }\n")?
+    lt_put("$dir/shop.blood", LC_SHOP)?
+    lt_put("$dir/main.blood", "namespace demo\n")?
+    let uri = blood.lsp.path_to_uri("$dir/main.blood")?
+    let root = blood.lsp.path_to_uri(dir)?
+    let be = lsp_backend_new(LspBackendConfig { identity: k2r_identity()? })
+    defer lsp_backend_close(mut be)
+    let _ = lsp_backend_handle(mut be, .Initialize { root_uri: .Some(root), root_path: .None, encoding: .Utf8 })
+    let _ = lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(uri.clone(), 1, "namespace demo\n") })
+    let _ = lsp_backend_handle(mut be, .DidChange { doc: lt_doc(uri.clone(), 2, text.clone()) })
+    let id = blood.lsp.RpcId.Int { value: 1 }
+    match lsp_backend_handle(mut be, .Completion { id, doc: lt_doc(uri, 2, text), byte_offset: at, token: 1 }) {
+        .Completion { result, .. } => result
+        _ => blood.lsp.CompletionList { is_incomplete: false, items: [] }
+    }
+}
+
+priv fn lc_item(list: blood.lsp.CompletionList, label: str) -> Option<blood.lsp.CompletionItem> {
+    for i in list.items { if i.label == label { return .Some(i.clone()) } }
+    .None
+}
+
+priv fn lc_has(list: blood.lsp.CompletionList, label: str) -> bool { lc_item(list, label) is .Some }
+
+test "completion offers locals in scope, sibling names and keywords, not later locals" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let got = lc_complete("namespace demo\npub fn helper() -> u64 { 1 }\npub fn run(count: u64) -> u64 {\n    let total = count\n    to^\n    let later = 2\n    total\n}\n")?
+        assert lc_has(got, "total") && lc_has(got, "count")
+        assert lc_has(got, "helper") && lc_has(got, "shop") && lc_has(got, "return")
+        assert !lc_has(got, "later")
+    }
+}
+
+test "completion after a namespace lists its public names only" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let got = lc_complete("namespace demo\npub fn run() { shop.^ }\n")?
+        assert lc_has(got, "User") && lc_has(got, "find_user")
+        assert !lc_has(got, "hidden")
+        assert lc_item(got, "User") is .Some(u) && u.kind == blood.lsp.COMPLETION_STRUCT
+    }
+}
+
+test "completion in a type position offers types, not functions" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let bare = lc_complete("namespace demo\npub fn helper() {}\npub struct Local {}\npub fn run(u: L^) {}\n")?
+        assert lc_has(bare, "Local") && lc_has(bare, "u64") && !lc_has(bare, "helper")
+        let path = lc_complete("namespace demo\npub fn run(u: shop.^) {}\n")?
+        assert lc_has(path, "User") && !lc_has(path, "find_user")
+    }
+}
+
+test "completion after an enum lists its variants" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let got = lc_complete("namespace demo\npub fn run() { let s = shop.Status.^ }\n")?
+        assert lc_has(got, "Open") && lc_has(got, "Paid")
+    }
+}
+
+test "completion after a value lists fields and methods of its type" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let got = lc_complete("namespace demo\npub fn run(user: shop.User) -> u64 {\n    user.^\n}\n")?
+        assert lc_item(got, "name") is .Some(f) && f.kind == blood.lsp.COMPLETION_FIELD && f.detail == .Some("str")
+        let .Some(m) = lc_item(got, "greeting") else { std.test.fail_msg("no greeting method"); return }
+        assert m.kind == blood.lsp.COMPLETION_METHOD
+        assert m.documentation is .Some(doc) && doc.value.contains("Says hello.")
+    }
+}
+
+test "completion follows calls, patterns and half-typed members to the receiver's type" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let got = lc_complete("namespace demo\npub fn run() {\n    if shop.find_user() is .Hit(u) {\n        let g = u.gr^\n    }\n}\n")?
+        assert lc_has(got, "greeting") && lc_has(got, "age")
+    }
+}
+
+test "completion after a value survives an unknown name in another function" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let got = lc_complete("namespace demo\npub fn other() -> u64 { not_written_yet() }\npub fn run(user: shop.User) { user.^ }\n")?
+        assert lc_has(got, "greeting") && lc_has(got, "age")
+    }
+}
+
+test "completion replaces only the typed part of the word" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let got = lc_complete("namespace demo\npub fn run(user: shop.User) -> u64 { user.ag^ }\n")?
+        let .Some(age) = lc_item(got, "age") else { std.test.fail_msg("no age field"); return }
+        let .Some(edit) = age.text_edit else { std.test.fail_msg("no edit on age"); return }
+        assert edit.new_text == "age"
+        assert edit.range.end.character - edit.range.start.character == 2
+    }
+}
+
+test "completion stays quiet in comments, strings, numbers and new names" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        assert lc_complete("namespace demo\n// see sh^\npub fn run() {}\n")?.items.is_empty()
+        assert lc_complete("namespace demo\npub fn run() -> str { \"shop.^\" }\n")?.items.is_empty()
+        assert lc_complete("namespace demo\npub fn run() -> u64 { 10^ }\n")?.items.is_empty()
+        assert lc_complete("namespace demo\npub fn run() { let na^ = 1 }\n")?.items.is_empty()
+    }
+}
+
+test "completion leaves hover working on the same text" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "blood-lsp-complete-hover")?
+        defer { std.os.remove_all(dir) ?? () }
+        lt_put("$dir/package.blood", "Package { name: \"demo\" }\n")?
+        lt_put("$dir/shop.blood", LC_SHOP)?
+        let src = "namespace demo\npub fn run(user: shop.User) -> str { user.greeting() }\n"
+        lt_put("$dir/main.blood", src)?
+        let uri = blood.lsp.path_to_uri("$dir/main.blood")?
+        let root = blood.lsp.path_to_uri(dir)?
+        let be = lsp_backend_new(LspBackendConfig { identity: k2r_identity()? })
+        defer lsp_backend_close(mut be)
+        let _ = lsp_backend_handle(mut be, .Initialize { root_uri: .Some(root), root_path: .None, encoding: .Utf8 })
+        let _ = lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(uri.clone(), 1, src.clone()) })
+        let at = lt_find_byte(src, "greeting")
+        let id = blood.lsp.RpcId.Int { value: 1 }
+        let _ = lsp_backend_handle(mut be, .Completion { id, doc: lt_doc(uri.clone(), 1, src.clone()), byte_offset: at, token: 1 })
+        assert lt_hover_has(mut be, uri, src, at, "greeting", "Says hello.")
+    }
+}

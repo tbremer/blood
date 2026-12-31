@@ -73,6 +73,20 @@ pub const SYMBOL_ENUM_MEMBER: u32 = 22u32
 pub const SYMBOL_STRUCT: u32 = 23u32
 pub const SYMBOL_TYPE_PARAMETER: u32 = 26u32
 
+/// LSP `CompletionItemKind` codes (numbered separately from `SymbolKind`).
+pub const COMPLETION_METHOD: u32 = 2u32
+pub const COMPLETION_FUNCTION: u32 = 3u32
+pub const COMPLETION_FIELD: u32 = 5u32
+pub const COMPLETION_VARIABLE: u32 = 6u32
+pub const COMPLETION_INTERFACE: u32 = 8u32
+pub const COMPLETION_MODULE: u32 = 9u32
+pub const COMPLETION_ENUM: u32 = 13u32
+pub const COMPLETION_KEYWORD: u32 = 14u32
+pub const COMPLETION_ENUM_MEMBER: u32 = 20u32
+pub const COMPLETION_CONSTANT: u32 = 21u32
+pub const COMPLETION_STRUCT: u32 = 22u32
+pub const COMPLETION_TYPE_PARAMETER: u32 = 25u32
+
 /// JSON-RPC 2.0 request identifier: integer, string, or `null`.
 @derive(std.Eq, std.Hash, std.Show)
 pub enum RpcId {
@@ -243,6 +257,12 @@ pub struct TextDocumentSyncOptions {
     @std.Json(omit_empty: true) pub save: Option<SaveOptions> = .None,
 }
 
+/// `textDocument/completion` options advertised by the server.
+@derive(std.Json, std.Eq)
+pub struct CompletionOptions {
+    @std.Json(rename_all: "camelCase") pub trigger_characters: Vec<str>,
+}
+
 /// Capabilities advertised by `blood lsp`.
 @derive(std.Json, std.Eq)
 pub struct ServerCapabilities {
@@ -253,6 +273,7 @@ pub struct ServerCapabilities {
     pub document_symbol_provider: bool,
     pub workspace_symbol_provider: bool,
     pub folding_range_provider: bool,
+    pub completion_provider: CompletionOptions,
 }
 
 /// Result returned by `initialize`.
@@ -387,6 +408,32 @@ pub struct MarkupContent {
 pub struct Hover {
     pub contents: MarkupContent,
     @std.Json(omit_empty: true) pub range: Option<Range> = .None,
+}
+
+/// Replacement of one single-line `range` by `new_text`.
+@derive(std.Json, std.Eq)
+pub struct TextEdit {
+    @std.Json(rename_all: "camelCase") pub range: Range,
+    pub new_text: str,
+}
+
+/// One suggestion returned by `textDocument/completion`.
+@derive(std.Json, std.Eq)
+pub struct CompletionItem {
+    @std.Json(rename_all: "camelCase") pub label: str,
+    pub kind: u32,
+    @std.Json(omit_empty: true) pub detail: Option<str> = .None,
+    @std.Json(omit_empty: true) pub documentation: Option<MarkupContent> = .None,
+    @std.Json(omit_empty: true) pub sort_text: Option<str> = .None,
+    @std.Json(omit_empty: true) pub text_edit: Option<TextEdit> = .None,
+}
+
+/// Result of `textDocument/completion`. `is_incomplete` asks the client to query again as the
+/// user types, because the list was capped.
+@derive(std.Json, std.Eq)
+pub struct CompletionList {
+    @std.Json(rename_all: "camelCase") pub is_incomplete: bool,
+    pub items: Vec<CompletionItem>,
 }
 
 /// Hierarchical outline node returned by `textDocument/documentSymbol`.

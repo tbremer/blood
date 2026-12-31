@@ -68,6 +68,7 @@ priv fn null_reply(move action: LspAction) -> LspReply {
         .Definition { id, token, .. } => .Definition { id, result: .None, token },
         .DocumentSymbols { id, token, .. } => .DocumentSymbols { id, result: [], token },
         .WorkspaceSymbols { id, token, .. } => .WorkspaceSymbols { id, result: [], token },
+        .Completion { id, token, .. } => .Completion { id, result: CompletionList { is_incomplete: false, items: [] }, token },
     }
 }
 
@@ -169,6 +170,7 @@ priv fn RecordingHost.handle(mut host: RecordingHost, move action: LspAction) ->
             }
         },
         LspAction.WorkspaceSymbols { id, token, .. } => LspReply.WorkspaceSymbols { id, result: [], token },
+        LspAction.Completion { id, token, .. } => LspReply.Completion { id, result: CompletionList { is_incomplete: false, items: [] }, token },
     }
 }
 
@@ -2222,4 +2224,22 @@ test "lsp server: didClose keeps republished unversioned diagnostics and clears 
     assert final_close[0].contains(uri_b)
     assert final_close[0].contains("\"diagnostics\":[]")
     assert !s.published_uris.contains(uri_b)
+}
+
+test "lsp server: completion advertises `.`, passes the byte offset and encodes the list" {
+    let s = Server.new("test")
+    let init = s.step_batch(["{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{}}}"])
+    let sent = for ev in init { if ev is .Send { frame } { break frame.clone() } } else { "" }
+    assert sent.contains("\"completionProvider\":{\"triggerCharacters\":[\".\"]}")
+    let _ = s.step_batch(["{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.blood\",\"languageId\":\"blood\",\"version\":1,\"text\":\"é x.\"}}}"])
+    let evs = s.step_batch(["{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.blood\"},\"position\":{\"line\":0,\"character\":4}}}"])
+    assert evs.len() == 1
+    let .Action { action: .Completion { id, byte_offset, token, .. } } = evs[0] else { std.test.fail_msg("no completion action"); return }
+    // Two bytes for the accented letter: UTF-16 column 4 is byte 5.
+    assert byte_offset == 5
+    let item = CompletionItem { label: "len", kind: COMPLETION_METHOD, sort_text: .Some("1len") }
+    let out = server_apply(mut s, .Completion { id: id.clone(), result: CompletionList { is_incomplete: true, items: [item] }, token })
+    assert out.len() == 1
+    assert out[0].contains("\"isIncomplete\":true") && out[0].contains("\"sortText\":\"1len\"")
+    assert !out[0].contains("textEdit")
 }

@@ -32,6 +32,7 @@ pub enum LspAction {
     DidClose { uri: str },
     Hover { id: RpcId, doc: OpenDoc, byte_offset: u64, token: u64 },
     Definition { id: RpcId, doc: OpenDoc, byte_offset: u64, token: u64 },
+    Completion { id: RpcId, doc: OpenDoc, byte_offset: u64, token: u64 },
     DocumentSymbols { id: RpcId, doc: OpenDoc, token: u64 },
     WorkspaceSymbols { id: RpcId, query: str, docs: Vec<OpenDoc>, token: u64 },
 }
@@ -56,6 +57,7 @@ pub enum LspReply {
     Diagnostics { batch: Vec<PublishDiagnosticsParams>, active_uris: Option<Set<str>> = .None },
     Hover { id: RpcId, result: Option<Hover>, token: u64 },
     Definition { id: RpcId, result: Option<Location>, token: u64 },
+    Completion { id: RpcId, result: CompletionList, token: u64 },
     DocumentSymbols { id: RpcId, result: Vec<DocumentSymbol>, token: u64 },
     WorkspaceSymbols { id: RpcId, result: Vec<SymbolInformation>, token: u64 },
 }
@@ -84,6 +86,7 @@ pub enum ServerPhase {
 priv enum PendingRequestKind {
     Hover,
     Definition,
+    Completion,
     DocumentSymbols,
     WorkspaceSymbols,
 }
@@ -126,6 +129,7 @@ pub fn default_capabilities(enc: PositionEncoding) -> ServerCapabilities {
         document_symbol_provider: true,
         workspace_symbol_provider: true,
         folding_range_provider: true,
+        completion_provider: CompletionOptions { trigger_characters: ["."] },
     }
 }
 
@@ -345,6 +349,15 @@ priv fn handle_request(mut s: Server, move id: RpcId, method: str, params_json: 
             return action_event(LspAction.Hover { id, doc, byte_offset, token })
         }
         return action_event(LspAction.Definition { id, doc, byte_offset, token })
+    }
+    if method == "textDocument/completion" {
+        let params = std.json.decode<TextDocumentPositionParams>(params_json) ??
+            return single_err_reply(id, ERR_INVALID_PARAMS, "invalid completion params")
+        let doc = s.docs.get_cloned(params.text_document.uri) ??
+            return send_event(encode_rpc_response(rpc_ok_null(id)))
+        let byte_offset = doc.index.position_to_offset(doc.text, params.position, s.encoding)
+        let token = record_in_flight(mut s.in_flight, mut s.next_token, id, .Completion)
+        return action_event(LspAction.Completion { id, doc, byte_offset, token })
     }
     if method == "textDocument/documentSymbol" {
         let params = std.json.decode<DocumentSymbolParams>(params_json) ??
@@ -770,6 +783,12 @@ priv fn server_apply(mut s: Server, move reply: LspReply) -> Vec<str> {
                 .Some(loc) => [encode_rpc_response(rpc_ok(id, std.json.encode<Location>(loc)))],
                 .None => [encode_rpc_response(rpc_ok_null(id))],
             }
+        },
+        LspReply.Completion { id, result, token } => {
+            if take_matching_in_flight(mut s.in_flight, id, .Completion, token) is .None {
+                return []
+            }
+            [encode_rpc_response(rpc_ok(id, std.json.encode<CompletionList>(result)))]
         },
         LspReply.DocumentSymbols { id, result, token } => {
             if take_matching_in_flight(mut s.in_flight, id, .DocumentSymbols, token) is .None {

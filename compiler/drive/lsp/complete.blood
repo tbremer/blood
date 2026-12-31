@@ -1,0 +1,695 @@
+/// `textDocument/completion` for the `blood lsp` backend.
+///
+/// The text around the cursor rarely parses while someone is typing, so completion works on a copy
+/// of the document with a placeholder name at the cursor:
+/// - **Names and dotted paths** come from the last-good workspace index (`LspBackend.defs`), the
+///   mounted `std` listing (`LspBackend.completion_std`) and the locals `nav.blood` finds in scope.
+/// - **Members** (`user.`) re-read the placeholder copy through `lsp_refresh` in probe mode, which
+///   stops before checking and leaves the index alone. The receiver's type and its methods come
+///   from the same `K2DotIndex` inference `blood map` and go to definition use.
+///
+/// Not covered yet: `.Variant` names that take their owner from the expected type, and field names
+/// inside a struct literal.
+namespace blood.drive
+
+/// Placeholder name spliced in at the cursor.
+priv const LSP_CURSOR: str = "blood_lsp_cursor"
+/// Items sent in one reply; a longer list is cut and marked incomplete.
+priv const LSP_COMPLETION_CAP: u64 = 1_000
+/// Reads tried for one member request, each dropping the items the last one refused.
+priv const LSP_PROBE_TRIES: u64 = 3
+
+priv const LSP_KEYWORDS: [str; 32] = [
+    "assert", "break", "catch", "const", "continue", "defer", "else", "enum", "errdefer", "fail",
+    "fails", "false", "fn", "for", "if", "impl", "in", "is", "layer", "let", "loop", "match",
+    "move", "mut", "needs", "priv", "provide", "pub", "return", "struct", "true", "while",
+]
+
+priv const LSP_BUILTIN_TYPES: [str; 13] = [
+    "bool", "f16", "f32", "f64", "i16", "i32", "i64", "i8", "str", "u16", "u32", "u64", "u8",
+]
+
+/// One variant, operation or field listed under a dotted path to its owner.
+priv struct LspDefMember {
+    priv name: str
+    priv kind: u32
+}
+
+/// A document copy for `refresh_once` to read instead of the open text of `uri`.
+priv struct LspProbe {
+    priv uri: str
+    priv text: str
+    /// Whether to list the members of the placeholder's receiver, or only refresh the `std` listing.
+    priv members: bool
+}
+
+/// What the placeholder turned out to be once the copy parsed.
+priv enum LspCursorKind {
+    Name
+    Type { base: str }
+    /// `base` is the dotted spelling before the last `.`, or empty for any other expression.
+    Member { base: str }
+}
+
+/// Names in scope at the placeholder, innermost last.
+priv struct LspCursorScope {
+    priv ns: str
+    priv locals: Vec<str>
+    priv type_params: Vec<str>
+}
+
+priv struct LspCursorHit {
+    priv kind: LspCursorKind
+    priv text: str
+    /// `(namespace, name, tag)` of the copy's own items, so a definition shows up as soon as it is
+    /// written, not once the whole file is free of errors.
+    priv items: Vec<(str, str, str)>
+    priv scope: Option<LspCursorScope>
+}
+
+/// The file asking for completions, for visibility checks.
+priv struct LspCaller {
+    priv rel: str
+    priv pkg: str
+    priv ns: str
+}
+
+/// Suggestions in rank order; the first item offered for a label wins.
+priv struct LspItems {
+    priv seen: Set<str> = Set.new()
+    priv items: Vec<blood.lsp.CompletionItem> = []
+}
+
+priv fn LspItems.offer(mut out: LspItems, label: str, kind: u32, rank: u32, detail: str, doc: str) {
+    if label.is_empty() || label == LSP_CURSOR || !out.seen.insert(label.clone()) { return }
+    out.items.push(blood.lsp.CompletionItem {
+        label: label.clone(),
+        kind,
+        detail: if detail.is_empty() { .None } else { .Some(detail.clone()) },
+        documentation: if doc.is_empty() { .None } else {
+            .Some(blood.lsp.MarkupContent { kind: blood.lsp.MARKUP_MARKDOWN, value: doc.clone() })
+        },
+        sort_text: .Some("$rank$label"),
+    })
+}
+
+priv fn lsp_completion_kind(tag: str) -> u32 {
+    match tag {
+        "struct" | "refined" => blood.lsp.COMPLETION_STRUCT
+        "enum" => blood.lsp.COMPLETION_ENUM
+        "trait" | "service" | "layer" | "bundle" => blood.lsp.COMPLETION_INTERFACE
+        "const" => blood.lsp.COMPLETION_CONSTANT
+        _ => blood.lsp.COMPLETION_FUNCTION
+    }
+}
+
+/// Records the variants of an enum and the operations of a service or trait, which are not
+/// definitions of their own.
+priv fn lsp_note_def_members(mut out: Map<u64, Vec<LspDefMember>>, def_index: u64, d: K2Def) {
+    let members: Vec<LspDefMember> = match d.def.kind {
+        .Enum { variants, .. } => [
+            LspDefMember { name: v.name.clone(), kind: blood.lsp.COMPLETION_ENUM_MEMBER }
+            for v in variants if !v.private
+        ]
+        .Service { ops, .. } | .Trait { ops, .. } => [
+            LspDefMember { name: o.name.clone(), kind: blood.lsp.COMPLETION_FUNCTION }
+            for o in ops if !o.private
+        ]
+        _ => []
+    }
+    if members.len() > 0 { out.insert(def_index, members) }
+}
+
+/// The namespace `d` is declared in: its full name without its own label.
+priv fn lsp_def_ns(d: LspDefInfo) -> view str {
+    if d.display.len() <= d.name.len() { d.display[0..0] } else { d.display[0..d.display.len() - d.name.len() - 1] }
+}
+
+/// Byte span of the identifier around `at`, empty when the cursor touches none.
+priv fn lsp_word_at(raw: [u8], at: u64) -> blood.lsp.ByteSpan {
+    let lo = at
+    while lo > 0 && lsp_is_ident_byte(raw[lo - 1]) { lo -= 1 }
+    let hi = at
+    while hi < raw.len() && lsp_is_ident_byte(raw[hi]) { hi += 1 }
+    blood.lsp.ByteSpan.new(lo, hi)
+}
+
+/// Whether the word at `lo` follows a member `.`, not the `..` of a range or rest pattern.
+priv fn lsp_after_dot(raw: [u8], lo: u64) -> bool {
+    lo > 0 && raw[lo - 1] == '.' && !(lo > 1 && raw[lo - 2] == '.')
+}
+
+/// The dotted path ending just before the `.` at `dot`, or empty when something else is there.
+priv fn lsp_path_before(text: str, raw: [u8], dot: u64) -> str {
+    let lo = dot
+    while lo > 0 && (lsp_is_ident_byte(raw[lo - 1]) || raw[lo - 1] == '.') { lo -= 1 }
+    let path = text[lo..dot]
+    if path.starts_with(".") { "" } else { path.clone() }
+}
+
+/// Whether `at` sits in a `//` comment, judged from its own line.
+priv fn lsp_in_comment(raw: [u8], at: u64) -> bool {
+    let i = at
+    while i > 0 && raw[i - 1] != '\n' { i -= 1 }
+    let quoted = false
+    while i < at {
+        if raw[i] == '\\' && quoted {
+            i += 2
+            continue
+        }
+        if raw[i] == '"' { quoted = !quoted }
+        if !quoted && raw[i] == '/' && i + 1 < at && raw[i + 1] == '/' { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn lsp_ends_at_cursor(path: str) -> Option<str> {
+    if path == LSP_CURSOR { return .Some("") }
+    if !path.ends_with(".$LSP_CURSOR") { return .None }
+    .Some(path[0..path.len() - LSP_CURSOR.len() - 1].clone())
+}
+
+/// Finds the placeholder in a parsed copy. `None` means it landed where a new name is being
+/// declared, or in a comment or string, where there is nothing to suggest.
+priv fn lsp_cursor_kind(surf: blood.Surface) -> Option<LspCursorKind> {
+    for e in surf.exprs {
+        match e.kind {
+            .Path { name } if name == LSP_CURSOR => return .Some(.Name)
+            .DotCall { recv, member, .. } if member == LSP_CURSOR => {
+                let segs = blood.resolve.segments(surf, recv) ?? []
+                return .Some(.Member { base: std.text.join(segs, ".") })
+            }
+            .Field { base, name } if name == LSP_CURSOR => {
+                let segs = blood.resolve.segments(surf, base) ?? []
+                return .Some(.Member { base: std.text.join(segs, ".") })
+            }
+            _ => ()
+        }
+    }
+    for t in surf.types {
+        if t.kind is .Path { name, .. } && lsp_ends_at_cursor(name) is .Some(base) {
+            return .Some(.Type { base })
+        }
+    }
+    for p in surf.pats {
+        let path = match p.kind {
+            .Name { path } | .Variant { path, .. } => path
+            _ => continue
+        }
+        // A bare pattern name binds a new local, so only a dotted one is looked up.
+        if lsp_ends_at_cursor(path) is .Some(base) && !base.is_empty() {
+            return .Some(.Type { base })
+        }
+    }
+    .None
+}
+
+/// Tries the placeholder in each shape the grammar may want at the cursor. Returns `.Err(())` when
+/// no copy parses, which says nothing about what the cursor is on.
+priv fn lsp_find_cursor(rel: str, text: str, raw: [u8], word: blood.lsp.ByteSpan) -> Result<Option<LspCursorHit>, ()> {
+    let called = word.hi < raw.len() && raw[word.hi] == '('
+    let shapes: Vec<str> = if called {
+        ["", " {}"]
+    } else if lsp_after_dot(raw, word.lo) {
+        ["()", "", "() {}", " {}"]
+    } else {
+        ["", " {}"]
+    }
+    let parsed = false
+    for shape in shapes {
+        let copy = "${text[0..word.lo]}$LSP_CURSOR$shape${text[word.hi..text.len()]}"
+        let .Ok(surf) = (try blood.resolve.parse_for_path(rel, copy)) else { continue }
+        parsed = true
+        let .Some(kind) = lsp_cursor_kind(surf) else { continue }
+        let scope = lsp_cursor_scope(rel, copy, surf)
+        return .Ok(.Some(LspCursorHit { kind, text: copy, items: lsp_file_items(surf), scope }))
+    }
+    if parsed { .Ok(.None) } else { .Err(()) }
+}
+
+priv fn lsp_file_items(surf: blood.Surface) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    for it in surf.items {
+        let tag = match it.kind {
+            .Fn | .Sig => "fn"
+            .Struct => "struct"
+            .Enum => "enum"
+            .Trait => "trait"
+            .Service => "service"
+            .Layer => "layer"
+            .Bundle => "bundle"
+            .Alias => "refined"
+            .Const => "const"
+            .Test | .LayerLet | .Impl | .DerivedImpl | .Cleanup => continue
+        }
+        if !it.name.contains(".") { out.push((it.ns.clone(), it.name.clone(), tag)) }
+    }
+    out
+}
+
+/// Walks `surf` with the navigation walker and keeps the scope it had at the placeholder.
+priv fn lsp_cursor_scope(rel: str, text: str, surf: blood.Surface) -> Option<LspCursorScope> {
+    let resolver = lsp_type_resolver_new()
+    let ctx = LspNavCtx {
+        origin: LspNavOrigin { rel: rel.clone(), pkg: "" },
+        raw: std.bytes.of_str(text),
+        resolver,
+        cursor: LSP_CURSOR,
+    }
+    for it in surf.items {
+        lsp_nav_walk_item(mut ctx, surf, surf.ns, it, false, 0u32)
+        if ctx.cursor_scope is .Some { break }
+    }
+    std.mem.take(mut ctx.cursor_scope)
+}
+
+/// Whether a qualified path in `caller` may name `d`: `priv` items only in their own file.
+priv fn lsp_path_visible(d: LspDefInfo, caller: LspCaller) -> bool {
+    !d.private || (!caller.rel.is_empty() && d.path == caller.rel)
+}
+
+priv fn lsp_is_completable(d: LspDefInfo) -> bool {
+    d.tag != "impl" && d.tag != "test" && !d.name.contains("~")
+}
+
+priv fn lsp_first_line(text: str) -> str {
+    let end = text.find("\n") ?? text.len()
+    text[0..end].clone()
+}
+
+/// Offers what comes after `prefix.` in one definition list: definitions, the namespaces on the way
+/// to deeper ones, and the variants or operations of the definition `prefix` names.
+priv fn lsp_offer_path(mut out: LspItems, defs: [LspDefInfo], members: Map<u64, Vec<LspDefMember>>, caller: LspCaller, prefix: str, types_only: bool) {
+    let stem = "$prefix."
+    let spaces: Vec<str> = []
+    for d in defs {
+        if !lsp_is_completable(d) || !lsp_path_visible(d, caller) { continue }
+        if d.display == prefix {
+            if members.get_view(d.def_index) is .Some(ms) {
+                for m in ms { out.offer(m.name, m.kind, 0, d.display, "") }
+            }
+            continue
+        }
+        if !d.display.starts_with(stem) { continue }
+        // `std.rt` is the runtime's own plumbing.
+        if d.display.starts_with("std.rt.") && !prefix.starts_with("std.rt") { continue }
+        let rest = d.display[stem.len()..d.display.len()].clone()
+        if k2_first_dot(rest) is .Some(at) {
+            spaces.push(rest[0..at].clone())
+        } else if !types_only || lsp_is_type_nav_tag(d.tag) {
+            out.offer(rest, lsp_completion_kind(d.tag), 1, lsp_first_line(d.sig), d.doc)
+        }
+    }
+    // After the definitions, so `User` is offered as a struct rather than as the path to `User.new`.
+    for s in spaces {
+        if prefix != "std" || s != "rt" { out.offer(s, blood.lsp.COMPLETION_MODULE, 2, "", "") }
+    }
+}
+
+/// The full spellings `base` may stand for in `caller`: relative to its namespace, as written, and
+/// through a `@prelude` name (`Vec` is `std.Vec`).
+priv fn lsp_base_paths(caller: LspCaller, base: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !caller.ns.is_empty() { out.push(blood.declared_join(caller.ns, base)) }
+    out.push(base.clone())
+    let cut = k2_first_dot(base) ?? base.len()
+    if blood.resolve.std_prelude().get_cloned_str(base[0..cut]) is .Some(full) {
+        out.push("$full${base[cut..base.len()]}")
+    }
+    out
+}
+
+priv fn lsp_path_items(be: LspBackend, caller: LspCaller, base: str, types_only: bool) -> LspItems {
+    let out = LspItems {}
+    for prefix in lsp_base_paths(caller, base) {
+        lsp_offer_path(mut out, be.defs.view_of(), be.def_members, caller, prefix, types_only)
+        lsp_offer_path(mut out, be.completion_std.view_of(), be.completion_std_members, caller, prefix, types_only)
+    }
+    out
+}
+
+/// Everything a bare name can be: locals, the file's own namespace, `@prelude`, root namespaces.
+priv fn lsp_name_items(be: LspBackend, caller: LspCaller, hit: Option<LspCursorHit>, types_only: bool) -> LspItems {
+    let out = LspItems {}
+    if hit is .Some(h) && h.scope is .Some(s) {
+        if !types_only {
+            for i in 0..s.locals.len() {
+                out.offer(s.locals[s.locals.len() - 1 - i], blood.lsp.COMPLETION_VARIABLE, 0, "", "")
+            }
+        }
+        for t in s.type_params { out.offer(t, blood.lsp.COMPLETION_TYPE_PARAMETER, 0, "", "") }
+    }
+    let roots: Vec<str> = ["std"]
+    for d in be.defs {
+        if d.is_upstream_std || !lsp_is_completable(d) { continue }
+        let wanted = !types_only || lsp_is_type_nav_tag(d.tag)
+        let same_ns = !d.name.contains(".") && lsp_def_ns(d) == caller.ns
+        // Files of one package and namespace share `priv` names.
+        if same_ns && wanted && (!d.private || be.pkg_by_rel.get_cloned_str(d.path) == .Some(caller.pkg.clone())) {
+            out.offer(d.name, lsp_completion_kind(d.tag), 1, lsp_first_line(d.sig), d.doc)
+        }
+        if !lsp_path_visible(d, caller) { continue }
+        match k2_first_dot(d.display) {
+            .Some(at) => roots.push(d.display[0..at].clone())
+            .None if wanted => out.offer(d.display, lsp_completion_kind(d.tag), 2, lsp_first_line(d.sig), d.doc)
+            .None => ()
+        }
+    }
+    let prelude: Map<str, str> = Map.new()
+    let names = blood.resolve.std_prelude()
+    for short in names.keys_view() {
+        if names.get_view_str(short) is .Some(full) { prelude.insert(full.to_owned(), short.clone()) }
+    }
+    for d in be.completion_std {
+        let .Some(short) = prelude.get_view_str(d.display) else { continue }
+        if types_only && !lsp_is_type_nav_tag(d.tag) { continue }
+        out.offer(short.to_owned(), lsp_completion_kind(d.tag), 3, lsp_first_line(d.sig), d.doc)
+    }
+    if hit is .Some(h) {
+        for it in h.items {
+            if !it.0.is_empty() && it.0 != caller.ns { continue }
+            if types_only && !lsp_is_type_nav_tag(it.2) { continue }
+            out.offer(it.1, lsp_completion_kind(it.2), 1, "", "")
+        }
+    }
+    for r in roots { out.offer(r, blood.lsp.COMPLETION_MODULE, 4, "", "") }
+    if types_only {
+        for t in LSP_BUILTIN_TYPES { out.offer(t, blood.lsp.COMPLETION_KEYWORD, 3, "", "") }
+    } else {
+        for k in LSP_KEYWORDS { out.offer(k, blood.lsp.COMPLETION_KEYWORD, 5, "", "") }
+    }
+    out
+}
+
+/// Runs one read-only refresh over the probe's text in place of the open document. Returns the byte
+/// offsets in that text where names failed to load, or nothing when the read went through.
+priv fn lsp_run_probe(mut be: LspBackend, move probe: LspProbe) -> Vec<u64> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let uri = probe.uri.clone()
+    let text = probe.text.clone()
+    be.probe_items = []
+    be.probe = .Some(probe)
+    let reply = lsp_refresh(mut be)
+    be.probe = .None
+    let .Diagnostics { batch, .. } = reply else { return [] }
+    let index = blood.lsp.LineIndex.build(text)
+    let faults: Vec<u64> = []
+    for item in batch {
+        if item.uri != uri { continue }
+        for d in item.diagnostics { faults.push(index.position_to_offset(text, d.range.start, be.encoding)) }
+    }
+    faults
+}
+
+/// Blanks every item of `text` that holds a fault, keeping line breaks. `None` when a fault sits in
+/// the item with the placeholder, or in no item, because blanking can't help then.
+priv fn lsp_without_items_at(rel: str, text: str, faults: Vec<u64>) -> Option<str> {
+    let surf = blood.resolve.parse_for_path(rel, text) ?? return .None
+    let cursor = text.find(LSP_CURSOR) ?? return .None
+    let raw = std.bytes.of_str(text)
+    for f in faults {
+        let span = for it in surf.items {
+            if it.span.lo.to_u64() <= f && f < it.span.hi.to_u64() { break it.span }
+        } else { return .None }
+        if span.lo.to_u64() <= cursor && cursor < span.hi.to_u64() { return .None }
+        for i in span.lo.to_u64()..span.hi.to_u64() { if raw[i] != '\n' { raw[i] = ' ' } }
+    }
+    (try std.bytes.to_str(raw)).ok()
+}
+
+/// Lists the members of the placeholder's receiver in `text`. One unknown name refuses a whole file,
+/// so when another item holds it, that item is dropped from the copy and the read runs again.
+priv fn lsp_probe_members(mut be: LspBackend, uri: str, rel: str, move text: str) -> Vec<blood.lsp.CompletionItem> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    for _ in 0..LSP_PROBE_TRIES {
+        let faults = lsp_run_probe(mut be, LspProbe { uri: uri.clone(), text: text.clone(), members: true })
+        if faults.is_empty() { break }
+        text = lsp_without_items_at(rel, text, faults) ?? break
+    }
+    std.mem.take(mut be.probe_items)
+}
+
+priv fn lsp_std_listed(be: LspBackend) -> bool {
+    be.completion_std_of is .Some(key) && key == be.last_std
+}
+
+/// Answers `textDocument/completion` at `byte_offset` of `doc`.
+priv fn lsp_resolve_completion(
+    mut be: LspBackend, doc: blood.lsp.OpenDoc, byte_offset: u64,
+) -> blood.lsp.CompletionList needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let none = blood.lsp.CompletionList { is_incomplete: false, items: [] }
+    let .Some(rel) = lsp_rel_path(be.cfg.root, doc.uri) else { return none }
+    let raw = std.bytes.of_str(doc.text)
+    let at = std.num.min(byte_offset, raw.len())
+    let word = lsp_word_at(raw, at)
+    // `10.` and `0x1f`: a word that starts with a digit is a number.
+    if word.lo < at && raw[word.lo] >= '0' && raw[word.lo] <= '9' { return none }
+    let hit = lsp_find_cursor(rel, doc.text, raw, word)
+    if hit is .Ok(.None) || lsp_in_comment(raw, at) { return none }
+
+    if !lsp_std_listed(be) {
+        // The last-good text always loads; the placeholder itself is a name nothing binds.
+        let text = match be.snapshots.get_cloned(doc.uri) { .Some(s) => s.text, .None => doc.text.clone() }
+        let _ = lsp_run_probe(mut be, LspProbe { uri: doc.uri.clone(), text, members: false })
+    }
+    let caller = lsp_caller(be, rel, hit)
+    let items: Vec<blood.lsp.CompletionItem> = match hit {
+        .Ok(.Some(h)) => match h.kind {
+            .Name => lsp_name_items(be, caller, .Some(h), false).items
+            .Type { base } => if base.is_empty() {
+                lsp_name_items(be, caller, .Some(h), true).items
+            } else {
+                lsp_path_items(be, caller, base, true).items
+            }
+            .Member { base } => lsp_member_items(mut be, doc.uri, h, caller, base)
+        }
+        // Nothing parsed: offer what the index alone can answer.
+        _ => if lsp_after_dot(raw, word.lo) {
+            let base = lsp_path_before(doc.text, raw, word.lo - 1)
+            if base.is_empty() { [] } else { lsp_path_items(be, caller, base, false).items }
+        } else {
+            lsp_name_items(be, caller, .None, false).items
+        }
+    }
+    lsp_completion_list(doc, blood.lsp.ByteSpan.new(word.lo, at), move items, be.encoding)
+}
+
+priv fn lsp_caller(be: LspBackend, rel: str, hit: Result<Option<LspCursorHit>, ()>) -> LspCaller {
+    let caller = LspCaller { rel: rel.clone(), pkg: be.pkg_by_rel.get_cloned_str(rel) ?? "", ns: "" }
+    if be.defs_by_path.get_view_str(rel) is .Some(rows) && rows.len() > 0 {
+        caller.ns = lsp_def_ns(be.defs[rows[0]]).to_owned()
+    }
+    if hit is .Ok(.Some(h)) && h.scope is .Some(s) { caller.ns = s.ns.clone() }
+    caller
+}
+
+/// `base.` is a path unless its head is a local, so the index answers `std.text.` with no re-read.
+priv fn lsp_member_items(
+    mut be: LspBackend, uri: str, h: LspCursorHit, caller: LspCaller, base: str,
+) -> Vec<blood.lsp.CompletionItem> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let head = base[0..k2_first_dot(base) ?? base.len()]
+    let is_local = h.scope is .Some(s) && s.locals.contains(head.clone())
+    if !base.is_empty() && !is_local {
+        let path = lsp_path_items(be, caller, base, false)
+        if path.items.len() > 0 { return path.items }
+    }
+    lsp_probe_members(mut be, uri, caller.rel, h.text.clone())
+}
+
+/// Attaches the edit that replaces the typed part of the word, and applies the reply cap.
+priv fn lsp_completion_list(
+    doc: blood.lsp.OpenDoc, typed: blood.lsp.ByteSpan, move items: Vec<blood.lsp.CompletionItem>,
+    enc: blood.lsp.PositionEncoding,
+) -> blood.lsp.CompletionList {
+    let is_incomplete = items.len() > LSP_COMPLETION_CAP
+    if is_incomplete {
+        let want = std.text.lower(doc.text[typed.lo..typed.hi])
+        items.retain { i => std.text.lower(i.label).contains(want) }
+        items.truncate(LSP_COMPLETION_CAP)
+    }
+    let range = typed.to_range(doc.index, doc.text, enc)
+    for i in 0..items.len() {
+        items[i].text_edit = .Some(blood.lsp.TextEdit { range, new_text: items[i].label.clone() })
+    }
+    blood.lsp.CompletionList { is_incomplete, items: move items }
+}
+
+/// Probe half of `refresh_once`: refreshes the `std` listing when its identity changed, and lists
+/// the members of the placeholder's receiver when asked. Never touches the last-good index.
+priv fn lsp_probe_read(
+    mut be: LspBackend, mut read: K2Read, upstream_pkgs: Set<str>, lazy_decls: bool, members: bool,
+) needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let listed = lsp_std_listed(be)
+    let kept = std.mem.take(mut be.completion_rows)
+    if listed && lazy_decls { lsp_seat_std_rows(mut read, move kept)? }
+    let name_to_row: Map<blood_core.DefName, u64> = Map.new()
+    for i in 0..read.defs.len() { name_to_row.insert(read.defs[i].name.clone(), i) }
+    lsp_hydrate_all_catalog(mut read, upstream_pkgs, mut name_to_row, lazy_decls)?
+    if !listed {
+        lsp_list_std(mut be, read, upstream_pkgs)
+        be.completion_std_of = .Some(be.last_std)
+    }
+    if members { be.probe_items = lsp_receiver_items(mut read, upstream_pkgs) }
+    if !read.pin.verify() { fail .Source(.Superseded) }
+    be.completion_rows = [d for d in move std.mem.take(mut read.defs) if d.loaded && upstream_pkgs.contains_str(d.name.pkg)]
+}
+
+/// Puts the `std` rows an earlier probe decoded back into `read`, so a request decodes only the
+/// checkout's own rows. Rows are reused all or nothing: a store that numbers any of them
+/// differently may also renumber what they point at.
+priv fn lsp_seat_std_rows(mut read: K2Read, move kept: Vec<K2Def>) needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    if kept.is_empty() { return }
+    let names: Map<blood_core.DefId, blood_core.DefName> = Map.new()
+    for e in read.pin.entries()? { names.insert(e.id, e.name.clone()) }
+    let same = for d in kept {
+        if !(names.get_view(d.id) is .Some(n) && n == d.name) { break false }
+    } else { true }
+    if !same { return }
+    for d in move kept {
+        let row = read.by_id.get_cloned(d.id) ?? read.defs.len()
+        if row < read.defs.len() && read.defs[row].loaded { continue }
+        read.by_id.insert(d.id, row)
+        read.by_id_names.insert(d.id, d.display.clone())
+        if !d.stem.eq(blood.zero_hash()) { read.by_stem.insert(d.stem, row) }
+        if row < read.defs.len() {
+            read.defs[row] = move d
+        } else {
+            read.by_display.push_entry<str, u64>(d.display.clone(), row)
+            read.defs.push(move d)
+            read.dots_done.push(false)
+        }
+    }
+}
+
+/// Public `std` definitions, without signatures: printing thousands of them costs more than the
+/// rest of the listing.
+priv fn lsp_list_std(mut be: LspBackend, read: K2Read, upstream_pkgs: Set<str>) {
+    be.completion_std_members.clear()
+    let out: Vec<LspDefInfo> = []
+    for d in read.defs {
+        if !d.loaded || d.private || d.tag == "impl" || d.tag == "test" { continue }
+        if !upstream_pkgs.contains_str(d.name.pkg) { continue }
+        lsp_note_def_members(mut be.completion_std_members, out.len(), d)
+        out.push(LspDefInfo {
+            id: d.id,
+            def_index: out.len(),
+            name: d.name.label.clone(),
+            display: d.display.clone(),
+            path: "",
+            tag: d.tag.clone(),
+            is_upstream_std: true,
+            has_span: false,
+            sig: "${d.tag} ${d.display}",
+            doc: d.sidecar.docs.clone(),
+            span: blood.lsp.ByteSpan.new(0, 0),
+            selection_span: blood.lsp.ByteSpan.new(0, 0),
+        })
+    }
+    be.completion_std = move out
+}
+
+/// The row holding the placeholder call or field, and its receiver expression.
+priv fn lsp_find_receiver(defs: Vec<K2Def>, upstream_pkgs: Set<str>) -> Option<(u64, u64)> {
+    for fi in 0..defs.len() {
+        if !defs[fi].loaded || upstream_pkgs.contains_str(defs[fi].name.pkg) { continue }
+        for o in defs[fi].open {
+            if o is blood.Open.DotCall { expr, member } && member == LSP_CURSOR
+                && expr.to_u64() < defs[fi].def.exprs.len()
+                && defs[fi].def.exprs[expr.to_u64()] is .Call { args, has_member: false, .. }
+                && args.len() > 0
+            {
+                return .Some((fi, args[0].value.id))
+            }
+        }
+        for e in defs[fi].def.exprs {
+            if e is .Field { field, base } && field == LSP_CURSOR { return .Some((fi, base.id)) }
+        }
+    }
+    .None
+}
+
+/// Owner keys whose methods can apply to `head`: its own companions, then the traits it implements.
+priv fn lsp_head_owner_keys(
+    defs: Vec<K2Def>, by_id: Map<blood_core.DefId, u64>, ix: K2DotIndex, fi: u64, head: K2RecvHead,
+) -> Set<K2OwnerKey> {
+    let keys: Set<K2OwnerKey> = Set.new()
+    let traits: Vec<blood_core.DefId> = []
+    if k2_recv_owner_key(head) is .Some(own) {
+        let _ = keys.insert(own)
+        k2_collect_owner_impl_traits(defs, ix, fi, own, mut traits)
+    }
+    match head {
+        .Nominal { id, .. } => if by_id.get_cloned(id) is .Some(row) {
+            if defs[row].def.kind is .Refined { base, .. } {
+                let ref = K2TyRef { row, ty: base.id }
+                let under = k2_val_to_head(defs, by_id, fi, .Written { ref, subst: k2_subst_none() })
+                if k2_recv_owner_key(under) is .Some(k) { let _ = keys.insert(k) }
+            }
+        }
+        .Builtin { head: .Bytes } => {
+            let slice = k2_owner_builtin(.Slice)
+            let _ = keys.insert(slice)
+            k2_collect_owner_impl_traits(defs, ix, fi, slice, mut traits)
+        }
+        .TypeParam { row, index } => k2_collect_typeparam_traits(defs, by_id, row, index.to_u64(), mut traits)
+        _ => ()
+    }
+    k2_collect_wildcard_traits(defs, ix, fi, mut traits)
+    for t in traits {
+        for up in k2_supertraits(defs, by_id, t) { let _ = keys.insert(k2_owner_nominal(up)) }
+        let _ = keys.insert(k2_owner_nominal(t))
+    }
+    keys
+}
+
+/// Each field's declared type, or empty text where the printer has no spelling for it.
+priv fn lsp_field_types(read: K2Read, d: K2Def, fields: Vec<blood.DefField>) -> Vec<str> {
+    let pres = k2_def_presentation(d.def, d.display, d.name.label, d.sidecar, k2_slot_names(read, d))
+    [k2_print_doc_type(d.def, pres, f.ty) ?? "" for f in fields]
+}
+
+/// Lists the fields and methods of the placeholder's receiver, or nothing when its type is unknown.
+priv fn lsp_receiver_items(mut read: K2Read, upstream_pkgs: Set<str>) -> Vec<blood.lsp.CompletionItem> needs { std.sys.Fs } {
+    let .Some((fi, recv)) = lsp_find_receiver(read.defs, upstream_pkgs) else { return [] }
+    let ix = k2_take_or_build_dot_index(mut read)
+    let fctx = k2_prepare_def_ctx(read.defs, read.by_id, read.by_stem, fi)
+    let val = k2_expr_val(read.defs, read.by_id, mut ix, mut fctx, recv, 0)
+    let head = k2_val_to_head(read.defs, read.by_id, fi, val)
+    if head is .Unresolved { return [] }
+
+    let out = LspItems {}
+    if head is .Nominal { id, .. } && read.by_id.get_cloned(id) is .Some(row)
+        && read.defs[row].def.kind is .Struct { fields, .. }
+    {
+        let _ = k2_need_slot_names(mut read, row)
+        let types = lsp_field_types(read, read.defs[row], fields)
+        for i in 0..fields.len() {
+            if fields[i].private && read.defs[row].name.pkg != read.defs[fi].name.pkg { continue }
+            out.offer(fields[i].name, blood.lsp.COMPLETION_FIELD, 0, types[i], "")
+        }
+    }
+
+    // Narrow by owner first, then let the shared lookup settle precedence and visibility.
+    let keys = lsp_head_owner_keys(read.defs, read.by_id, ix, fi, head)
+    let names: Set<str> = Set.new()
+    for k in ix.by_key.keys_view() { if keys.contains(k.owner) { let _ = names.insert(k.member.clone()) } }
+    for k in fctx.local_by_key.keys_view() { if keys.contains(k.owner) { let _ = names.insert(k.member.clone()) } }
+    let picked: Vec<(str, K2MethodCand)> = []
+    for name in names.items_view() {
+        let cands = k2_candidates_for_head(read.defs, read.by_id, mut ix, mut fctx, head, name, false)
+        if cands.len() > 0 { picked.push((name.clone(), cands[0])) }
+    }
+    let rows: Vec<u64> = [p.1.m_row for p in picked if !(p.1.kind is .TraitOp)]
+    k2_need_text(mut read, rows)
+    for p in picked {
+        let d = read.defs[p.1.m_row]
+        let (rank, detail): (u32, str) = if p.1.kind is .TraitOp {
+            (2, "trait ${d.display}")
+        } else {
+            (1, lsp_first_line(k2_sig(read, d)))
+        }
+        let doc = if p.1.kind is .TraitOp { "" } else { d.sidecar.docs.clone() }
+        out.offer(p.0, blood.lsp.COMPLETION_METHOD, rank, detail, doc)
+    }
+    out.offer("clone", blood.lsp.COMPLETION_METHOD, 2, "built in", "")
+    out.items
+}

@@ -1,7 +1,7 @@
 {
   "name": "blood",
   "displayName": "Blood",
-  "description": "Blood language support: highlighting, errors, hover and go to definition",
+  "description": "Blood language support: highlighting, completion, errors, hover and go to definition",
   "version": "0.2.0",
   "publisher": "anomalyco",
   "license": "MIT",
@@ -85,7 +85,7 @@
         "blood.lsp.enabled": {
           "type": "boolean",
           "default": true,
-          "markdownDescription": "Run `blood lsp` for errors, hover and go to definition. Turn it off to keep only highlighting."
+          "markdownDescription": "Run `blood lsp` for completion, errors, hover and go to definition. Turn it off to keep only highlighting."
         }
       }
     }

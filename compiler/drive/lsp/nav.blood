@@ -112,6 +112,9 @@ priv struct LspNavCtx {
     priv pat_steps: Vec<LspPatStep> = []
     out: Vec<LspNavSpan> = []
     priv implicit_pats: Vec<LspImplicitPat> = []
+    /// Completion placeholder to look for (empty while indexing), and the scope found at it.
+    priv cursor: str = ""
+    priv cursor_scope: Option<LspCursorScope> = .None
 }
 
 /// Whether `tag` names a definition valid in explicit type, trait, service, layer, bundle, or
@@ -428,6 +431,17 @@ priv fn lsp_nav_truncate_type_params(mut ctx: LspNavCtx, mark: u64) {
     }
 }
 
+/// Records the scope the first time the walk meets the completion placeholder.
+priv fn lsp_nav_note_cursor(mut ctx: LspNavCtx, item_ns: str, name: str) {
+    if ctx.cursor.is_empty() || ctx.cursor_scope is .Some { return }
+    if name != ctx.cursor && !name.ends_with(".${ctx.cursor}") { return }
+    ctx.cursor_scope = .Some(LspCursorScope {
+        ns: item_ns.clone(),
+        locals: [l.0.clone() for l in ctx.locals],
+        type_params: ctx.type_params.clone(),
+    })
+}
+
 priv fn lsp_nav_lookup_local(ctx: LspNavCtx, name: str) -> Option<blood.lsp.ByteSpan> {
     let i = ctx.locals.len()
     while i > 0u64 {
@@ -496,6 +510,7 @@ priv fn lsp_nav_walk_ty(mut ctx: LspNavCtx, surf: blood.Surface, item_ns: str, t
     match node.kind {
         .Unit | .Simd { .. } => ()
         .Path { name, args } => {
+            lsp_nav_note_cursor(mut ctx, item_ns, name)
             lsp_nav_emit_type_path(mut ctx, item_ns, name, node.span)
             for a in args {
                 lsp_nav_walk_ty(mut ctx, surf, item_ns, a, next)
@@ -841,6 +856,7 @@ priv fn lsp_nav_walk_expr(mut ctx: LspNavCtx, surf: blood.Surface, item_ns: str,
         match expr.kind {
         .Lit { .. } | .Pinned { .. } | .ImplicitVariant { .. } => ()
         .Path { name } => {
+            lsp_nav_note_cursor(mut ctx, item_ns, name)
             if lsp_nav_lookup_local(ctx, name) is .Some(def_sp) {
                 let use_sp = blood.lsp.ByteSpan.new(expr.span.lo.to_u64(), expr.span.hi.to_u64())
                 if use_sp.len() > 0u64 {
@@ -899,7 +915,8 @@ priv fn lsp_nav_walk_expr(mut ctx: LspNavCtx, surf: blood.Surface, item_ns: str,
                 _ => lsp_nav_walk_expr(mut ctx, surf, item_ns, rhs, next)
             }
         }
-        .Field { base, .. } => {
+        .Field { base, name } => {
+            lsp_nav_note_cursor(mut ctx, item_ns, name)
             // Walk only `base`; never resolve the field name against lexical locals.
             lsp_nav_walk_expr(mut ctx, surf, item_ns, base, next)
         }
@@ -912,7 +929,8 @@ priv fn lsp_nav_walk_expr(mut ctx: LspNavCtx, surf: blood.Surface, item_ns: str,
                 lsp_nav_walk_expr(mut ctx, surf, item_ns, a.value, next)
             }
         }
-        .DotCall { recv, type_args, args, .. } => {
+        .DotCall { recv, member, type_args, args, .. } => {
+            lsp_nav_note_cursor(mut ctx, item_ns, member)
             lsp_nav_walk_expr(mut ctx, surf, item_ns, recv, next)
             for t in type_args {
                 lsp_nav_walk_ty(mut ctx, surf, item_ns, t, next)

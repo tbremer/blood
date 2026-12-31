@@ -810,6 +810,7 @@ priv fn lsp_index_from_read(
     let expr_targets_by_def: Map<u64, Map<u32, u64>> = Map.new()
     let idx_defs_by_rel: Map<str, Vec<blood.lsp.IndexedDef>> = Map.new()
     let pkg_by_rel: Map<str, str> = Map.new()
+    let def_members: Map<u64, Vec<LspDefMember>> = Map.new()
     let type_resolver = lsp_type_resolver_new()
     let sig_scratch = blood.parse_scratch_new()
 
@@ -927,7 +928,9 @@ priv fn lsp_index_from_read(
             selection_span: sel_span,
             parent_def_index: .None,
             container_name: container,
+            private: d.private,
         })
+        lsp_note_def_members(mut def_members, out_idx, d)
     }
 
     // Build a fresh `SnapshotStore` and per-document navigation index so no stale aliased URI
@@ -951,6 +954,8 @@ priv fn lsp_index_from_read(
     be.defs = defs
     be.defs_by_path = defs_by_path
     be.expr_targets = expr_targets_by_def
+    be.def_members = move def_members
+    be.pkg_by_rel = move pkg_by_rel
     be.snapshots = next_snapshots
     be.open_base_text.clear()
     be.indexed_digests.clear()
