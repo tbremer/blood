@@ -4,12 +4,12 @@ Syntax grammars and editor extensions for Blood.
 
 | Editor | What you get | How to set it up |
 | --- | --- | --- |
-| VS Code, Cursor, Windsurf, VSCodium | Highlighting, auto-closing brackets and quotes, toggling `//` comments, brace indentation; in VS Code also breakpoints | [Package the extension and install it](textmate/README.md#install). For VS Code, there's also a [debugger setup](textmate/README.md#debug-a-program) |
+| VS Code, Cursor, Windsurf, VSCodium | Language server, highlighting, auto-closing brackets and quotes, toggling `//` comments, brace indentation; in VS Code also breakpoints | [Package the extension and install it](textmate/README.md#install). For VS Code, there's also a [debugger setup](textmate/README.md#debug-a-program) |
 | Zed | Highlighting, auto-closing brackets and quotes, toggling `//` comments, indentation, outline | In Zed, run **zed: install dev extension** and choose `editors/zed/` in a checkout of this repository |
 | Neovim | Highlighting, folds, indentation, toggling `//` comments, language server | [Install the plugin and the parser](nvim/README.md) |
 | Sublime Text | Highlighting | [Copy one file](sublime/README.md#install) |
 
-`blood lsp` is the language server. It runs over stdin and stdout, shows errors while you type, and answers hover, go to definition, symbols and folding. Completion, rename and find references aren't there yet. So far only the Neovim page shows how to start it.
+`blood lsp` is the language server. It runs over stdin and stdout, shows errors while you type, and answers hover, go to definition, symbols and folding. Completion, rename and find references aren't there yet. The VS Code extension starts it for you, and the Neovim page shows how to set it up.
 
 The rest of this page is for working on the grammars.
 
@@ -55,7 +55,7 @@ diff editors/tree-sitter/queries/highlights.scm editors/nvim/queries/blood/highl
 
 ## TextMate / VS Code
 
-`editors/textmate/` is a standalone VS Code extension providing `source.blood` highlighting (`blood.tmLanguage.json`) and bracket/comment rules (`language-configuration.json`). It also works in Cursor, Windsurf, VSCodium, and any TextMate-compatible highlighter (such as Shiki).
+`editors/textmate/` is a standalone VS Code extension providing `source.blood` highlighting (`blood.tmLanguage.json`), bracket/comment rules (`language-configuration.json`) and a client for `blood lsp` (`extension.js`). The grammar also works in Cursor, Windsurf, VSCodium, and any TextMate-compatible highlighter (such as Shiki).
 
 See [editors/textmate/README.md](./textmate/README.md) for how to package it as a `.vsix` or link it.
 

@@ -1,8 +1,8 @@
 {
   "name": "blood",
   "displayName": "Blood",
-  "description": "Blood language support: syntax highlighting via TextMate",
-  "version": "0.1.0",
+  "description": "Blood language support: highlighting, errors, hover and go to definition",
+  "version": "0.2.0",
   "publisher": "anomalyco",
   "license": "MIT",
   "homepage": "https://github.com/anomalyco/blood#readme",
@@ -18,20 +18,39 @@
     "blood",
     "blood-lang",
     "syntax-highlighting",
-    "grammar"
+    "grammar",
+    "language-server"
   ],
   "engines": {
-    "vscode": "^1.70.0"
+    "vscode": "^1.82.0"
   },
   "categories": [
     "Programming Languages"
   ],
+  "main": "./dist/extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Highlighting works in untrusted folders. The Blood language server starts once you trust the folder.",
+      "restrictedConfigurations": [
+        "blood.path"
+      ]
+    },
+    "virtualWorkspaces": {
+      "supported": "limited",
+      "description": "Highlighting only: the language server needs files on disk."
+    }
+  },
   "contributes": {
     "languages": [
       {
         "id": "blood",
-        "aliases": ["Blood"],
-        "extensions": [".blood"],
+        "aliases": [
+          "Blood"
+        ],
+        "extensions": [
+          ".blood"
+        ],
         "configuration": "./language-configuration.json"
       }
     ],
@@ -46,6 +65,39 @@
       {
         "language": "blood"
       }
-    ]
+    ],
+    "commands": [
+      {
+        "command": "blood.restartServer",
+        "title": "Restart Language Server",
+        "category": "Blood"
+      }
+    ],
+    "configuration": {
+      "title": "Blood",
+      "properties": {
+        "blood.path": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "markdownDescription": "Full path to the `blood` program. Leave empty to use the one on `PATH`."
+        },
+        "blood.lsp.enabled": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Run `blood lsp` for errors, hover and go to definition. Turn it off to keep only highlighting."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "esbuild extension.js --bundle --platform=node --format=cjs --external:vscode --minify --outfile=dist/extension.js",
+    "vscode:prepublish": "npm run build",
+    "package": "vsce package --no-dependencies"
+  },
+  "devDependencies": {
+    "@vscode/vsce": "4.1.1",
+    "esbuild": "0.28.2",
+    "vscode-languageclient": "9.0.1"
   }
 }

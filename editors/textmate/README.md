@@ -1,6 +1,6 @@
 # Blood for VS Code
 
-Syntax highlighting (`source.blood`) and bracket/comment editing rules for the Blood programming language, backed by TextMate (`blood.tmLanguage.json`).
+Highlighting, errors, hover text and go to definition for the Blood programming language. Highlighting comes from TextMate (`blood.tmLanguage.json`); the rest comes from `blood lsp`.
 
 Works in VS Code, Cursor, Windsurf, and VSCodium.
 
@@ -9,7 +9,16 @@ Works in VS Code, Cursor, Windsurf, and VSCodium.
 - TextMate syntax highlighting for `.blood` files (keywords, contextual concurrency expressions, raw identifiers, scalars, nested `${...}` interpolation, line-aligned `"""` block strings, `r"..."`/`r#"..."#` raw strings, `b"..."`/`c"..."` literals, `0b`/`0o`/`0x` integer literals, attributes, and `//`/`///` comments).
 - Auto-closing brackets and quotes, `//` line-comment toggling, and brace indentation rules.
 - Breakpoints in `.blood` files, for a debugger extension ([setup](#debug-a-program)).
-- No language server yet: the extension doesn't start `blood lsp`, so it shows no errors, hover text or definitions.
+- Errors while you type, hover text, go to definition, outline and workspace symbols, from the `blood lsp` that comes with your compiler.
+
+## Settings
+
+| Setting | Use |
+| --- | --- |
+| `blood.path` | Full path to `blood`, if it isn't on the `PATH` your editor sees. Set it in your user settings, or in the remote settings for a remote window: a repository can't set it for you |
+| `blood.lsp.enabled` | Turn off to keep only highlighting |
+
+**Blood: Restart Language Server** in the command palette starts a new server, for example after `blood update`. The server starts once you trust the folder.
 
 ## Install
 
@@ -19,11 +28,12 @@ Both ways start in the root folder of a checkout of this repository.
 
 ```sh
 cd editors/textmate
-bunx @vscode/vsce package --no-dependencies
-code --install-extension blood-0.1.0.vsix
+npm ci
+npm run package
+code --install-extension blood-0.2.0.vsix
 ```
 
-The extension has no dependencies. Without the flag, `vsce` looks for them with npm and fails if you don't have it.
+`npm run package` bundles the language client into `dist/extension.js`, so the `.vsix` has no dependencies.
 
 Substitute `cursor`, `windsurf`, or `codium` for `code` as needed.
 
@@ -32,10 +42,11 @@ Substitute `cursor`, `windsurf`, or `codium` for `code` as needed.
 Start VS Code first. It only notices a new link in this folder while it's running.
 
 ```sh
+(cd editors/textmate && npm ci && npm run build)
 ln -s "$(pwd)/editors/textmate" ~/.vscode/extensions/blood
 ```
 
-Reload the editor window after creating the symlink.
+Reload the editor window after creating the symlink, and after each `npm run build`.
 
 ### Using the grammar elsewhere (Shiki, etc.)
 
