@@ -1,0 +1,258 @@
+/// Rebuilds a file that is broken away from the cursor, so completion can still read it.
+///
+/// One syntax error refuses a whole file, and one unknown name refuses every changed file. The copy
+/// a completion probe reads therefore works by top-level item: an item that can't be used keeps its
+/// header with an empty body, so code that names it still resolves. Only the item holding the cursor
+/// is repaired line by line. Nothing here changes the document or the last-good index.
+///
+/// Items are found by layout, a line starting in column 0, because there is no parse to ask.
+namespace blood.drive
+
+/// Bodies tried per item before giving up on its header; the first `{` may be a `needs` row.
+priv const LSP_STUB_BRACES: u64 = 6
+/// Broken lines dropped from the item being typed in.
+priv const LSP_DROP_LINES: u64 = 4
+
+/// A file split around the item that holds the cursor, with every other item made to parse.
+priv struct LspSplit {
+    priv before: str
+    priv item: str
+    priv after: str
+    /// Where `item` starts in the original text.
+    priv lo: u64
+}
+
+priv fn lsp_line_at(raw: [u8], at: u64) -> blood.lsp.ByteSpan {
+    let lo = std.num.min(at, raw.len())
+    while lo > 0 && raw[lo - 1] != '\n' { lo -= 1 }
+    let hi = lo
+    while hi < raw.len() && raw[hi] != '\n' { hi += 1 }
+    blood.lsp.ByteSpan.new(lo, hi)
+}
+
+priv fn lsp_first_ink(raw: [u8], line: blood.lsp.ByteSpan) -> u64 {
+    let i = line.lo
+    while i < line.hi && (raw[i] == ' ' || raw[i] == '\t') { i += 1 }
+    i
+}
+
+/// Overwrites `span` with spaces, so every offset outside it still holds.
+priv fn lsp_blank(text: str, span: blood.lsp.ByteSpan) -> str {
+    let raw = std.bytes.of_str(text)
+    for i in span.lo..std.num.min(span.hi, raw.len()) { if raw[i] != '\n' { raw[i] = ' ' } }
+    (try std.bytes.to_str(raw)).ok() ?? text.clone()
+}
+
+/// Top-level items by layout. Doc comments and attributes belong to the item under them.
+priv fn lsp_items_by_layout(raw: [u8]) -> Vec<blood.lsp.ByteSpan> {
+    let starts: Vec<u64> = [0]
+    let leading = true
+    let at = 0
+    while at < raw.len() {
+        let b = raw[at]
+        let lead = b == '/' || b == '@'
+        if lead || lsp_is_ident_byte(b) {
+            if !leading { starts.push(at) }
+            leading = lead
+        }
+        at = lsp_line_at(raw, at).hi + 1
+    }
+    let out: Vec<blood.lsp.ByteSpan> = []
+    for i in 0..starts.len() {
+        let hi = if i + 1 < starts.len() { starts[i + 1] } else { raw.len() }
+        out.push(blood.lsp.ByteSpan.new(starts[i], hi))
+    }
+    out
+}
+
+priv fn lsp_parses(rel: str, text: str) -> bool { (try blood.resolve.parse_for_path(rel, text)) is .Ok }
+
+/// `item` with an empty body, or a blank line when its header doesn't parse either.
+priv fn lsp_stub_item(rel: str, item: str) -> str {
+    let raw = std.bytes.of_str(item)
+    let tried = 0
+    for i in 0..raw.len() {
+        if raw[i] != '{' { continue }
+        if tried == LSP_STUB_BRACES { break }
+        tried += 1
+        let stub = "${item[0..i + 1]}}\n"
+        let .Ok(surf) = (try blood.resolve.parse_for_path(rel, stub)) else { continue }
+        // A header alone is a signature with no body, which only a trait or service may hold.
+        if surf.items.len() == 1 && !(surf.items[0].kind is .Sig) { return stub }
+    }
+    "\n"
+}
+
+/// `text` with every item that doesn't parse reduced to its header.
+priv fn lsp_recover_file(rel: str, text: str) -> str {
+    let out = ""
+    for span in lsp_items_by_layout(std.bytes.of_str(text)) {
+        let item = text[span.lo..span.hi]
+        if lsp_parses(rel, item) { out.push(item) } else { out.push(lsp_stub_item(rel, item)) }
+    }
+    out
+}
+
+priv fn lsp_split_at(rel: str, text: str, at: u64) -> Option<LspSplit> {
+    for span in lsp_items_by_layout(std.bytes.of_str(text)) {
+        if at < span.lo || (at >= span.hi && span.hi < text.len()) { continue }
+        return .Some(LspSplit {
+            before: lsp_recover_file(rel, text[0..span.lo]),
+            item: text[span.lo..span.hi].clone(),
+            after: lsp_recover_file(rel, text[span.hi..text.len()]),
+            lo: span.lo,
+        })
+    }
+    .None
+}
+
+/// Removes the `.` of half-typed members left at the end of other lines. A dot glues its line to the
+/// next one, so `user.` above the cursor would take the cursor's line as its member. Chains break
+/// before the dot in Blood, which makes a trailing one unfinished. Unless `all`, only the line above
+/// the cursor is touched, and only when the cursor's word isn't that line's own missing member.
+priv fn lsp_drop_open_dots(text: str, word: blood.lsp.ByteSpan, all: bool) -> str {
+    let raw = std.bytes.of_str(text)
+    let here = lsp_line_at(raw, word.lo)
+    let out = text.clone()
+    let above: Option<u64> = .None
+    let at = 0
+    while at < raw.len() {
+        let line = lsp_line_at(raw, at)
+        at = line.hi + 1
+        let end = line.hi
+        while end > line.lo && (raw[end - 1] == ' ' || raw[end - 1] == '\t' || raw[end - 1] == '\r') { end -= 1 }
+        if end == line.lo || line.lo == here.lo { continue }
+        let open = end > line.lo + 1 && raw[end - 1] == '.' && raw[end - 2] != '.' && !lsp_in_comment(raw, end)
+        if line.lo < here.lo { above = if open { .Some(end - 1) } else { .None } }
+        if all && open { out = lsp_blank(out, blood.lsp.ByteSpan.new(end - 1, end)) }
+    }
+    if above is .Some(dot) && lsp_first_ink(raw, here) < word.lo {
+        out = lsp_blank(out, blood.lsp.ByteSpan.new(dot, dot + 1))
+    }
+    out
+}
+
+/// What closes the delimiters still open at the end of `text`, or nothing when it ends inside a
+/// string, where there is nothing to complete.
+priv fn lsp_closers(text: str) -> Option<str> {
+    let raw = std.bytes.of_str(text)
+    let open: Vec<u8> = []
+    let i = 0
+    while i < raw.len() {
+        let b = raw[i]
+        if open.len() > 0 && open[open.len() - 1] == '"' {
+            if b == '\\' { i += 2; continue }
+            if b == '"' { open.truncate(open.len() - 1) }
+            if b == '$' && i + 1 < raw.len() && raw[i + 1] == '{' {
+                open.push('}')
+                i += 1
+            }
+            i += 1
+            continue
+        }
+        if b == '/' && i + 1 < raw.len() && raw[i + 1] == '/' {
+            i = lsp_line_at(raw, i).hi
+            continue
+        }
+        if b == '"' && i + 2 < raw.len() && raw[i + 1] == '"' && raw[i + 2] == '"' {
+            i += 3
+            while i + 2 < raw.len() && !(raw[i] == '"' && raw[i + 1] == '"' && raw[i + 2] == '"') { i += 1 }
+            if i + 2 >= raw.len() { return .None }
+            i += 3
+            continue
+        }
+        // `'{'` and `'\''`: a byte literal holds no delimiter.
+        if b == '\'' && i + 2 < raw.len() {
+            let end = if raw[i + 1] == '\\' { i + 3 } else { i + 2 }
+            if end < raw.len() && raw[end] == '\'' { i = end + 1; continue }
+        }
+        match b {
+            '(' => open.push(')')
+            '[' => open.push(']')
+            '{' => open.push('}')
+            '"' => open.push('"')
+            _ => if open.len() > 0 && open[open.len() - 1] == b { open.truncate(open.len() - 1) }
+        }
+        i += 1
+    }
+    if open.len() > 0 && open[open.len() - 1] == '"' { return .None }
+    open.reverse()
+    (try std.bytes.to_str(open)).ok()
+}
+
+/// Makes `lead` + `mid` + closers parse by blanking lines of `lead` the parser refuses. The header
+/// line and the cursor's own line are never blanked.
+priv fn lsp_close_lead(rel: str, move lead: str, mid: str) -> Option<str> {
+    for _ in 0..LSP_DROP_LINES + 1 {
+        let closers = lsp_closers(lead) ?? return .None
+        let item = "$lead$mid$closers\n"
+        let refused: Option<u64> = try {
+            let _ = blood.resolve.parse_for_path(rel, item)?
+            .None
+        } catch {
+            blood.Rejected { diags } => if diags.len() > 0 && diags[0].site is .Text { lo, .. } {
+                .Some(lo.to_u64())
+            } else { return .None }
+        }
+        let at = refused ?? return .Some(item)
+        let raw = std.bytes.of_str(lead)
+        let bad = lsp_line_at(raw, at)
+        if at >= lsp_line_at(raw, raw.len()).lo || bad.lo == 0 { return .None }
+        if lsp_first_ink(raw, bad) == bad.hi { return .None }
+        lead = lsp_blank(lead, bad)
+    }
+    .None
+}
+
+/// The first readings of the cursor's item that parse with the placeholder in it: whole, or cut
+/// after the cursor and closed.
+priv fn lsp_repair_item(rel: str, item: str, word: blood.lsp.ByteSpan, shapes: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let lead = item[0..word.lo]
+    for shape in shapes {
+        let whole = "$lead$LSP_CURSOR$shape${item[word.hi..item.len()]}"
+        if lsp_parses(rel, whole) { out.push(whole) }
+    }
+    for shape in shapes {
+        if lsp_close_lead(rel, lead.clone(), "$LSP_CURSOR$shape") is .Some(cut) { out.push(cut) }
+    }
+    out
+}
+
+/// Drops what failed to load at `faults` from `text`. Items lose their bodies, then their headers if
+/// that wasn't enough. The placeholder's own item loses the faulty lines, or everything after the
+/// cursor. `None` when the fault is on the placeholder's line.
+priv fn lsp_without_faults(rel: str, text: str, faults: Vec<u64>) -> Option<str> {
+    let cursor = (try text.find(LSP_CURSOR)).ok()
+    let out = ""
+    for span in lsp_items_by_layout(std.bytes.of_str(text)) {
+        let item = text[span.lo..span.hi].clone()
+        let bad = [f - span.lo for f in faults if f >= span.lo && f < span.hi]
+        if bad.is_empty() { out.push(item); continue }
+        if cursor is .Some(c) && c >= span.lo && c < span.hi {
+            out.push(lsp_item_without_lines(rel, item, bad, c - span.lo) ?? return .None)
+            continue
+        }
+        let stub = lsp_stub_item(rel, item)
+        out.push(if stub == item { "\n" } else { stub })
+    }
+    .Some(out)
+}
+
+priv fn lsp_item_without_lines(rel: str, item: str, bad: Vec<u64>, cursor: u64) -> Option<str> {
+    let raw = std.bytes.of_str(item)
+    let here = lsp_line_at(raw, cursor)
+    let kept = item.clone()
+    let after = false
+    for f in bad {
+        if f >= here.lo && f < here.hi { return .None }
+        if f >= here.hi { after = true; continue }
+        kept = lsp_blank(kept, lsp_line_at(raw, f))
+    }
+    if !after && lsp_parses(rel, kept) { return .Some(kept) }
+    let lead = kept[0..cursor].clone()
+    match lsp_close_lead(rel, lead.clone(), kept[cursor..here.hi]) {
+        .Some(cut) => .Some(cut)
+        .None => lsp_close_lead(rel, move lead, "$LSP_CURSOR()")
+    }
+}

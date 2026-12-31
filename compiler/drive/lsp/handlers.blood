@@ -215,6 +215,11 @@ priv fn refresh_once(mut be: LspBackend, can_retry: bool) -> RefreshAttempt need
             open_rels.push(rel.clone())
         }
     }
+    if be.probe is .Some(p) {
+        for rel in p.others.keys_view() {
+            if p.others.get_cloned_str(rel) is .Some(text) { overlays.insert(rel.clone(), text) }
+        }
+    }
     open_rels.sort()
     if open_rels.len() == 0u64 {
         lsp_clear_index(mut be)

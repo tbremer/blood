@@ -4,8 +4,9 @@ namespace blood.drive
 
 priv const LC_SHOP: str = "namespace shop\n\npub struct User { pub name: str, pub age: u64 }\npub enum Status { Open, Paid }\n/// Says hello.\npub fn User.greeting(u: User) -> str { u.name.clone() }\npub enum Found { Hit { user: User }, Miss }\npub fn find_user() -> Found { .Miss }\npriv fn hidden() -> u64 { 1 }\n"
 
-/// Completes at the `^` in `src`, saved as `main.blood` beside `shop.blood`.
-priv fn lc_complete(src: str) -> blood.lsp.CompletionList needs { std.os.Libc, std.sys.Fs, std.sys.Process }
+/// Completes at the `^` in `src`, open as `main.blood` beside `shop.blood`. `extra` is one more file's
+/// body on disk.
+priv fn lc_complete(src: str, extra: str = "") -> blood.lsp.CompletionList needs { std.os.Libc, std.sys.Fs, std.sys.Process }
     fails { std.os.Errno, std.sys.IoError, blood.lsp.UriError, blood.emit.EmitFault }
 {
     let dir = std.os.temp_dir(sse_tmp(), "blood-lsp-complete")?
@@ -14,6 +15,7 @@ priv fn lc_complete(src: str) -> blood.lsp.CompletionList needs { std.os.Libc, s
     let text = "${src[0..at]}${src[at + 1..src.len()]}"
     lt_put("$dir/package.blood", "Package { name: \"demo\" }\n")?
     lt_put("$dir/shop.blood", LC_SHOP)?
+    if !extra.is_empty() { lt_put("$dir/extra.blood", "namespace demo\n$extra")? }
     lt_put("$dir/main.blood", "namespace demo\n")?
     let uri = blood.lsp.path_to_uri("$dir/main.blood")?
     let root = blood.lsp.path_to_uri(dir)?
@@ -98,6 +100,77 @@ test "completion after a value survives an unknown name in another function" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let got = lc_complete("namespace demo\npub fn other() -> u64 { not_written_yet() }\npub fn run(user: shop.User) { user.^ }\n")?
         assert lc_has(got, "greeting") && lc_has(got, "age")
+    }
+}
+
+test "completion after a value survives a half-typed member on another line" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        assert lc_has(lc_complete("namespace demo\npub fn run(user: shop.User) -> str {\n    user.^\n    user.\n    \"done\"\n}\n")?, "greeting")
+        assert lc_has(lc_complete("namespace demo\npub fn run(user: shop.User) -> str {\n    user.greeting().\n    user.^\n    \"done\"\n}\n")?, "greeting")
+        assert lc_has(lc_complete("namespace demo\npub fn b(user: shop.User) {\n    user.\n}\npub fn run(user: shop.User) -> str {\n    user.^\n    \"done\"\n}\n")?, "greeting")
+    }
+}
+
+test "completion after a value survives syntax errors in its own function" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        assert lc_has(lc_complete("namespace demo\npub fn run(user: shop.User) -> str {\n    user.^\n    let y = = 3\n    \"done\"\n}\n")?, "greeting")
+        assert lc_has(lc_complete("namespace demo\npub fn run(user: shop.User) -> str {\n    let = 2\n    user.^\n    \"done\"\n}\n")?, "greeting")
+        assert lc_has(lc_complete("namespace demo\npub fn run(user: shop.User) -> str {\n    if true {\n        user.^\n        let y = (\n    }\n    \"done\"\n}\n")?, "greeting")
+    }
+}
+
+test "completion after a value survives syntax errors in other items" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        assert lc_has(lc_complete("namespace demo\npub fn b() -> u64 {\n    foo(1, \n}\npub fn run(user: shop.User) -> str {\n    user.^\n    \"done\"\n}\n")?, "greeting")
+        assert lc_has(lc_complete("namespace demo\npub fn run(user: shop.User) -> str {\n    user.^\n    \"done\"\n}\npub fn b() {\n    if true {\n}\npub fn c() {}\n")?, "greeting")
+        assert lc_has(lc_complete("namespace demo\npub struct Bad { pub x: }\npub fn run(user: shop.User) -> str {\n    user.^\n    \"done\"\n}\n")?, "greeting")
+    }
+}
+
+test "completion keeps the signature of a broken function" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        assert lc_has(lc_complete("namespace demo\npub fn b(user: shop.User) -> shop.User {\n    let x = \n}\npub fn run(user: shop.User) -> str {\n    b(user).^\n    \"done\"\n}\n")?, "greeting")
+    }
+}
+
+test "completion after a value survives an unknown name earlier in its function" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        assert lc_has(lc_complete("namespace demo\npub fn run(user: shop.User) -> str {\n    nope()\n    user.^\n    \"done\"\n}\n")?, "greeting")
+    }
+}
+
+test "completion offers locals and paths in a file with a syntax error" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        assert lc_has(lc_complete("namespace demo\npub fn b() { let x = }\npub fn run(user: shop.User) -> str {\n    us^\n    \"done\"\n}\n")?, "user")
+        assert lc_has(lc_complete("namespace demo\npub fn b() { let x = }\npub fn run(user: shop.User) -> str {\n    shop.^\n    \"done\"\n}\n")?, "find_user")
+    }
+}
+
+test "completion after a value survives errors in another file" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        assert lc_has(lc_complete("namespace demo\npub fn run(user: shop.User) -> str {\n    user.^\n    \"done\"\n}\n", "pub fn other() { let x = }\n")?, "greeting")
+        assert lc_has(lc_complete("namespace demo\npub fn run(user: shop.User) -> str {\n    user.^\n    \"done\"\n}\n", "pub fn other() { nope() }\n")?, "greeting")
+    }
+}
+
+test "completion stays quiet in a string when the file has a syntax error" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        assert lc_complete("namespace demo\npub fn b() { let x = }\npub fn run() -> str { \"shop.^\" }\n")?.items.is_empty()
+    }
+}
+
+test "completion treats a dot ending the line above as its own only when the word is all there is" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        assert lc_has(lc_complete("namespace demo\npub fn run(user: shop.User) -> str {\n    user.\n        gr^\n    \"done\"\n}\n")?, "greeting")
     }
 }
 

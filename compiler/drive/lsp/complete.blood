@@ -17,7 +17,7 @@ priv const LSP_CURSOR: str = "blood_lsp_cursor"
 /// Items sent in one reply; a longer list is cut and marked incomplete.
 priv const LSP_COMPLETION_CAP: u64 = 1_000
 /// Reads tried for one member request, each dropping the items the last one refused.
-priv const LSP_PROBE_TRIES: u64 = 3
+priv const LSP_PROBE_TRIES: u64 = 6
 
 priv const LSP_KEYWORDS: [str; 32] = [
     "assert", "break", "catch", "const", "continue", "defer", "else", "enum", "errdefer", "fail",
@@ -39,6 +39,8 @@ priv struct LspDefMember {
 priv struct LspProbe {
     priv uri: str
     priv text: str
+    /// Repaired copies of other files that wouldn't load, by workspace path.
+    priv others: Map<str, str>
     /// Whether to list the members of the placeholder's receiver, or only refresh the `std` listing.
     priv members: bool
 }
@@ -205,8 +207,9 @@ priv fn lsp_cursor_kind(surf: blood.Surface) -> Option<LspCursorKind> {
     .None
 }
 
-/// Tries the placeholder in each shape the grammar may want at the cursor. Returns `.Err(())` when
-/// no copy parses, which says nothing about what the cursor is on.
+/// Tries the placeholder in each shape the grammar may want at the cursor, first in the file as it
+/// stands, then with everything broken around it repaired. Returns `.Err(())` when no copy parses,
+/// which says nothing about what the cursor is on.
 priv fn lsp_find_cursor(rel: str, text: str, raw: [u8], word: blood.lsp.ByteSpan) -> Result<Option<LspCursorHit>, ()> {
     let called = word.hi < raw.len() && raw[word.hi] == '('
     let shapes: Vec<str> = if called {
@@ -216,14 +219,29 @@ priv fn lsp_find_cursor(rel: str, text: str, raw: [u8], word: blood.lsp.ByteSpan
     } else {
         ["", " {}"]
     }
+    let near = lsp_drop_open_dots(text, word, false)
+    let whole = ["${near[0..word.lo]}$LSP_CURSOR$shape${near[word.hi..near.len()]}" for shape in shapes]
+    let found = lsp_first_hit(rel, whole)
+    if found is .Ok { return found }
+
+    let clean = lsp_drop_open_dots(near, word, true)
+    let split = lsp_split_at(rel, clean, word.lo) ?? return .Err(())
+    let inner = blood.lsp.ByteSpan.new(word.lo - split.lo, word.hi - split.lo)
+    if lsp_closers(split.item[0..inner.lo]) is .None { return .Ok(.None) }
+    let repaired = lsp_repair_item(rel, split.item, inner, shapes)
+    lsp_first_hit(rel, ["${split.before}$item${split.after}" for item in repaired])
+}
+
+/// The first copy the placeholder can be found in. `.Ok(.None)` means a copy parsed and held it
+/// somewhere with nothing to suggest.
+priv fn lsp_first_hit(rel: str, copies: Vec<str>) -> Result<Option<LspCursorHit>, ()> {
     let parsed = false
-    for shape in shapes {
-        let copy = "${text[0..word.lo]}$LSP_CURSOR$shape${text[word.hi..text.len()]}"
+    for copy in copies {
         let .Ok(surf) = (try blood.resolve.parse_for_path(rel, copy)) else { continue }
         parsed = true
         let .Some(kind) = lsp_cursor_kind(surf) else { continue }
         let scope = lsp_cursor_scope(rel, copy, surf)
-        return .Ok(.Some(LspCursorHit { kind, text: copy, items: lsp_file_items(surf), scope }))
+        return .Ok(.Some(LspCursorHit { kind, text: copy.clone(), items: lsp_file_items(surf), scope }))
     }
     if parsed { .Ok(.None) } else { .Err(()) }
 }
@@ -329,19 +347,11 @@ priv fn lsp_path_items(be: LspBackend, caller: LspCaller, base: str, types_only:
     out
 }
 
-/// Everything a bare name can be: locals, the file's own namespace, `@prelude`, root namespaces.
-priv fn lsp_name_items(be: LspBackend, caller: LspCaller, hit: Option<LspCursorHit>, types_only: bool) -> LspItems {
-    let out = LspItems {}
-    if hit is .Some(h) && h.scope is .Some(s) {
-        if !types_only {
-            for i in 0..s.locals.len() {
-                out.offer(s.locals[s.locals.len() - 1 - i], blood.lsp.COMPLETION_VARIABLE, 0, "", "")
-            }
-        }
-        for t in s.type_params { out.offer(t, blood.lsp.COMPLETION_TYPE_PARAMETER, 0, "", "") }
-    }
-    let roots: Vec<str> = ["std"]
-    for d in be.defs {
+/// Offers the definitions of one list a bare name reaches, and collects root namespaces.
+priv fn lsp_offer_workspace(
+    mut out: LspItems, mut roots: Vec<str>, be: LspBackend, defs: [LspDefInfo], caller: LspCaller, types_only: bool,
+) {
+    for d in defs {
         if d.is_upstream_std || !lsp_is_completable(d) { continue }
         let wanted = !types_only || lsp_is_type_nav_tag(d.tag)
         let same_ns = !d.name.contains(".") && lsp_def_ns(d) == caller.ns
@@ -356,6 +366,22 @@ priv fn lsp_name_items(be: LspBackend, caller: LspCaller, hit: Option<LspCursorH
             .None => ()
         }
     }
+}
+
+/// Everything a bare name can be: locals, the file's own namespace, `@prelude`, root namespaces.
+priv fn lsp_name_items(be: LspBackend, caller: LspCaller, hit: Option<LspCursorHit>, types_only: bool) -> LspItems {
+    let out = LspItems {}
+    if hit is .Some(h) && h.scope is .Some(s) {
+        if !types_only {
+            for i in 0..s.locals.len() {
+                out.offer(s.locals[s.locals.len() - 1 - i], blood.lsp.COMPLETION_VARIABLE, 0, "", "")
+            }
+        }
+        for t in s.type_params { out.offer(t, blood.lsp.COMPLETION_TYPE_PARAMETER, 0, "", "") }
+    }
+    let roots: Vec<str> = ["std"]
+    lsp_offer_workspace(mut out, mut roots, be, be.defs.view_of(), caller, types_only)
+    lsp_offer_workspace(mut out, mut roots, be, be.completion_std.view_of(), caller, types_only)
     let prelude: Map<str, str> = Map.new()
     let names = blood.resolve.std_prelude()
     for short in names.keys_view() {
@@ -382,54 +408,56 @@ priv fn lsp_name_items(be: LspBackend, caller: LspCaller, hit: Option<LspCursorH
     out
 }
 
-/// Runs one read-only refresh over the probe's text in place of the open document. Returns the byte
-/// offsets in that text where names failed to load, or nothing when the read went through.
-priv fn lsp_run_probe(mut be: LspBackend, move probe: LspProbe) -> Vec<u64> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
-    let uri = probe.uri.clone()
-    let text = probe.text.clone()
+/// Runs one read-only refresh over the probe's text in place of the open document. Returns where
+/// names or syntax failed to load, by workspace path, or nothing when the read went through.
+priv fn lsp_run_probe(mut be: LspBackend, move probe: LspProbe) -> Map<str, Vec<blood.lsp.Position>> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
     be.probe_items = []
     be.probe = .Some(probe)
     let reply = lsp_refresh(mut be)
     be.probe = .None
-    let .Diagnostics { batch, .. } = reply else { return [] }
-    let index = blood.lsp.LineIndex.build(text)
-    let faults: Vec<u64> = []
+    let faults: Map<str, Vec<blood.lsp.Position>> = Map.new()
+    let .Diagnostics { batch, .. } = reply else { return faults }
     for item in batch {
-        if item.uri != uri { continue }
-        for d in item.diagnostics { faults.push(index.position_to_offset(text, d.range.start, be.encoding)) }
+        if item.diagnostics.is_empty() { continue }
+        let .Some(rel) = lsp_rel_path(be.cfg.root, item.uri) else { continue }
+        faults.insert(rel, [d.range.start for d in item.diagnostics])
     }
     faults
 }
 
-/// Blanks every item of `text` that holds a fault, keeping line breaks. `None` when a fault sits in
-/// the item with the placeholder, or in no item, because blanking can't help then.
-priv fn lsp_without_items_at(rel: str, text: str, faults: Vec<u64>) -> Option<str> {
-    let surf = blood.resolve.parse_for_path(rel, text) ?? return .None
-    let cursor = text.find(LSP_CURSOR) ?? return .None
-    let raw = std.bytes.of_str(text)
-    for f in faults {
-        let span = for it in surf.items {
-            if it.span.lo.to_u64() <= f && f < it.span.hi.to_u64() { break it.span }
-        } else { return .None }
-        if span.lo.to_u64() <= cursor && cursor < span.hi.to_u64() { return .None }
-        for i in span.lo.to_u64()..span.hi.to_u64() { if raw[i] != '\n' { raw[i] = ' ' } }
+/// The text a probe reads for `rel` before any repair: the open document, or the file on disk.
+priv fn lsp_text_of(be: LspBackend, rel: str) -> Option<str> needs { std.sys.Fs } {
+    if lsp_open_uri_by_rel(be).get_view_str(rel) is .Some(uri) && be.open_docs.get_view_str(uri) is .Some(doc) {
+        return .Some(doc.text.clone())
     }
-    (try std.bytes.to_str(raw)).ok()
+    (try std.sys.Fs.read_text(lsp_normalize_abs(be.cfg.root, rel))).ok()
 }
 
-/// Lists the members of the placeholder's receiver in `text`. One unknown name refuses a whole file,
-/// so when another item holds it, that item is dropped from the copy and the read runs again.
-priv fn lsp_probe_members(mut be: LspBackend, uri: str, rel: str, move text: str) -> Vec<blood.lsp.CompletionItem> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+/// Probes `text` as `uri`, repairing whatever refuses to load and reading again, and returns the
+/// members found. An unknown name anywhere refuses every changed file, not just its own.
+priv fn lsp_probe_repaired(
+    mut be: LspBackend, uri: str, rel: str, move text: str, members: bool,
+) -> Vec<blood.lsp.CompletionItem> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let others: Map<str, str> = Map.new()
     for _ in 0..LSP_PROBE_TRIES {
-        let faults = lsp_run_probe(mut be, LspProbe { uri: uri.clone(), text: text.clone(), members: true })
+        let faults = lsp_run_probe(mut be, LspProbe { uri: uri.clone(), text: text.clone(), others: others.clone(), members })
         if faults.is_empty() { break }
-        text = lsp_without_items_at(rel, text, faults) ?? break
+        for path in faults.keys_view() {
+            let old = if path == rel { text.clone() } else {
+                others.get_cloned_str(path) ?? lsp_text_of(be, path) ?? return []
+            }
+            let index = blood.lsp.LineIndex.build(old)
+            let at = [index.position_to_offset(old, p, be.encoding) for p in faults.get_cloned_str(path) ?? []]
+            let fixed = if lsp_parses(path, old) { lsp_without_faults(path, old, at) ?? return [] } else { lsp_recover_file(path, old) }
+            if path == rel { text = fixed } else { others.insert(path.clone(), fixed) }
+        }
     }
     std.mem.take(mut be.probe_items)
 }
 
 priv fn lsp_std_listed(be: LspBackend) -> bool {
-    be.completion_std_of is .Some(key) && key == be.last_std
+    // Workspace rows stand in only until the index has its own.
+    be.completion_std_of is .Some(key) && key == be.last_std && !(be.completion_local && be.defs.len() > 0)
 }
 
 /// Answers `textDocument/completion` at `byte_offset` of `doc`.
@@ -447,9 +475,9 @@ priv fn lsp_resolve_completion(
     if hit is .Ok(.None) || lsp_in_comment(raw, at) { return none }
 
     if !lsp_std_listed(be) {
-        // The last-good text always loads; the placeholder itself is a name nothing binds.
-        let text = match be.snapshots.get_cloned(doc.uri) { .Some(s) => s.text, .None => doc.text.clone() }
-        let _ = lsp_run_probe(mut be, LspProbe { uri: doc.uri.clone(), text, members: false })
+        // Not the copy with the placeholder: that is a name nothing binds.
+        let text = match be.snapshots.get_cloned(doc.uri) { .Some(s) => s.text, .None => lsp_recover_file(rel, doc.text) }
+        let _ = lsp_probe_repaired(mut be, doc.uri, rel, text, false)
     }
     let caller = lsp_caller(be, rel, hit)
     let items: Vec<blood.lsp.CompletionItem> = match hit {
@@ -492,7 +520,7 @@ priv fn lsp_member_items(
         let path = lsp_path_items(be, caller, base, false)
         if path.items.len() > 0 { return path.items }
     }
-    lsp_probe_members(mut be, uri, caller.rel, h.text.clone())
+    lsp_probe_repaired(mut be, uri, caller.rel, h.text.clone(), true)
 }
 
 /// Attaches the edit that replaces the typed part of the word, and applies the reply cap.
@@ -561,13 +589,16 @@ priv fn lsp_seat_std_rows(mut read: K2Read, move kept: Vec<K2Def>) needs { std.s
 }
 
 /// Public `std` definitions, without signatures: printing thousands of them costs more than the
-/// rest of the listing.
+/// rest of the listing. A workspace that has never loaded cleanly has no index, so its own
+/// definitions are listed here too.
 priv fn lsp_list_std(mut be: LspBackend, read: K2Read, upstream_pkgs: Set<str>) {
     be.completion_std_members.clear()
+    be.completion_local = be.defs.is_empty()
     let out: Vec<LspDefInfo> = []
     for d in read.defs {
         if !d.loaded || d.private || d.tag == "impl" || d.tag == "test" { continue }
-        if !upstream_pkgs.contains_str(d.name.pkg) { continue }
+        let upstream = upstream_pkgs.contains_str(d.name.pkg)
+        if !upstream && !be.completion_local { continue }
         lsp_note_def_members(mut be.completion_std_members, out.len(), d)
         out.push(LspDefInfo {
             id: d.id,
@@ -576,7 +607,7 @@ priv fn lsp_list_std(mut be: LspBackend, read: K2Read, upstream_pkgs: Set<str>) 
             display: d.display.clone(),
             path: "",
             tag: d.tag.clone(),
-            is_upstream_std: true,
+            is_upstream_std: upstream,
             has_span: false,
             sig: "${d.tag} ${d.display}",
             doc: d.sidecar.docs.clone(),

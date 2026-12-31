@@ -154,6 +154,8 @@ priv struct LspBackend {
     priv completion_std: Vec<LspDefInfo> = []
     priv completion_std_members: Map<u64, Vec<LspDefMember>> = Map.new()
     priv completion_std_of: Option<LspLastStd> = .None
+    /// Whether `completion_std` also holds workspace definitions, because nothing was indexed yet.
+    priv completion_local: bool = false
     /// Decoded `std` rows handed from one completion probe to the next.
     priv completion_rows: Vec<K2Def> = []
     /// Set only while `lsp_run_probe` drives a refresh, with what that refresh found.
